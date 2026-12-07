@@ -2,10 +2,11 @@
 
 **Claude Code as an AI trading desk on cTrader, with the risk rules enforced by hooks.**
 
-Claude analyses the market, plans trades, and manages positions through the cTrader local MCP server.
-Every order passes through a **risk guard hook** before it reaches cTrader. The hook is deterministic code, not
-the model's goodwill. If an order breaks a rule (no stop loss, too big, wrong symbol, poor reward:risk, desk
-halted), the hook blocks it, Claude reads the reason, fixes the order, and asks you before it retries.
+Claude analyses the market, plans trades and manages positions through the cTrader local MCP server.
+Every order and every amend passes through a **risk guard hook** before it reaches cTrader. The guard is
+deterministic code, not the model's goodwill. If an order breaks a rule (no stop loss, too big, too much risk,
+wrong symbol, poor reward:risk, desk halted), the hook blocks it, Claude reads the reason, fixes the order, and
+asks you before it retries.
 
 Built for the cTrader MCP Video Competition.
 
@@ -16,7 +17,7 @@ Built for the cTrader MCP Video Competition.
 
 ---
 
-## How it works
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -26,50 +27,94 @@ flowchart LR
         direction TB
         R[CLAUDE.md<br/>desk rulebook]
         S[ctrader-risk-math skill<br/>pip math + sizing]
-        P{{Permissions<br/>read = allow<br/>trade = ask<br/>startPlugin = deny}}
+        P{{Permissions<br/>read = allow · trade = ask<br/>startPlugin + direct HTTP = deny}}
     end
 
-    CC -->|tool call| PRE
+    CC -->|order / amend tool call| PRE
+    CC -->|Bash / PowerShell| SH
 
     subgraph H [Claude Code hooks]
         direction TB
-        PRE[PreToolUse<br/><b>risk_guard.py</b><br/>config/risk.json + HALT]
+        PRE[PreToolUse<br/><b>risk_guard.py</b><br/>risk.json + HALT]
+        SH[PreToolUse<br/><b>bash_guard.py</b><br/>no direct MCP access]
         POST[PostToolUse<br/><b>audit_log.py</b>]
     end
 
-    PRE -- "exit 2: RISK GUARD BLOCKED: …" --> CC
-    PRE -- "exit 0: allowed" --> MCP
+    PRE -- "deny: RISK GUARD BLOCKED: …" --> CC
+    SH -- "deny" --> CC
+    PRE -. "read-only lookups<br/>prices · position · order" .-> MCP
+    PRE -- "allowed" --> MCP
     PRE -. blocked .-> LOG[(logs/audit.jsonl)]
 
-    MCP[cTrader local MCP server<br/>127.0.0.1:9876/mcp] --> CT[cTrader Windows<br/>DEMO account]
+    MCP[cTrader local MCP server] --> CT[cTrader Windows<br/>DEMO account<br/>optional: confirm each trade]
     CT --> MCP --> POST --> LOG
     POST --> CC
 ```
 
 | Layer | File | Role |
 |---|---|---|
-| Rulebook | [`CLAUDE.md`](CLAUDE.md) | Demo only, analysis before every trade, "go" before every action, journal everything |
-| Limits | [`config/risk.json`](config/risk.json) | Allowed symbols, 0.1 lot cap, SL+TP required, min R:R 1.5, halt file |
-| Guard | [`.claude/hooks/risk_guard.py`](.claude/hooks/risk_guard.py) | PreToolUse: blocks bad orders with exit 2 and a one-line reason. Fails closed |
+| Rulebook | [`CLAUDE.md`](CLAUDE.md) | Demo only, analysis before every trade, "go" before every action, journal everything, never call the MCP server directly |
+| Limits | [`config/risk.json`](config/risk.json) | Symbols, per-symbol lot caps and max stop, €10 max risk, SL+TP, R:R ≥ 1.5, halt file |
+| Order guard | [`.claude/hooks/risk_guard.py`](.claude/hooks/risk_guard.py) | PreToolUse on every order and amend tool, under any MCP server prefix |
+| Live lookups | [`.claude/hooks/ctrader_lookup.py`](.claude/hooks/ctrader_lookup.py) | Read-only `get_spot_prices` / `get_positions` / `get_pending_orders` for the guard |
+| Shell guard | [`.claude/hooks/bash_guard.py`](.claude/hooks/bash_guard.py) | PreToolUse on Bash/PowerShell: blocks direct HTTP to the MCP server |
 | Audit | [`.claude/hooks/audit_log.py`](.claude/hooks/audit_log.py) | PostToolUse: one JSON line per trading call → `logs/audit.jsonl` |
-| Permissions | [`.claude/settings.json`](.claude/settings.json) | Read/chart tools auto-allowed, trading tools ask, `startPlugin` denied |
-| Math | [`.claude/skills/ctrader-risk-math/`](.claude/skills/ctrader-risk-math/SKILL.md) | Pips, R:R, pip value, position size. No mental arithmetic |
+| Permissions | [`.claude/settings.json`](.claude/settings.json) | Read/chart tools auto-allowed, trading tools ask, `startPlugin` and direct HTTP denied |
+| Math | [`.claude/skills/ctrader-risk-math/`](.claude/skills/ctrader-risk-math/SKILL.md) | Pips, R:R, pip value, position size within all limits |
 | Tool map | [`docs/ctrader-tools.md`](docs/ctrader-tools.md) | All 81 cTrader MCP tools, grouped, with field units |
 
-### What the guard enforces
+---
 
-| Rule | Applies to | Example message |
-|---|---|---|
-| Stop loss required | new orders; amends can't remove it | `RISK GUARD BLOCKED: no stop loss on EURUSD buy. Add a stop loss and retry.` |
-| Take profit required | new orders; amends can't remove it | `RISK GUARD BLOCKED: no take profit on EURUSD buy. Add a take profit and retry.` |
-| Max 0.1 lots (units converted per symbol, gold = 100/lot) | new orders, `amend_order` | `RISK GUARD BLOCKED: 0.5 lots on GBPUSD is over the 0.1 lot cap. Cut size to 0.1 lots or less and retry.` |
-| Allowed symbols: EURUSD, GBPUSD, XAUUSD, USDJPY | new orders | `RISK GUARD BLOCKED: BTCUSD not on the allowed list. Use one of EURUSD, GBPUSD, XAUUSD, USDJPY and retry.` |
-| Reward:risk ≥ 1.5 (`takeProfitPips / stopLossPips`) | new orders, `amend_order` | `RISK GUARD BLOCKED: R:R 1.00 on USDJPY buy is under 1.5. Widen TP to at least 45 pips or tighten SL and retry.` |
-| `HALT` file → no new risk | new orders, size/entry amends | `RISK GUARD BLOCKED: trading HALTED, new EURUSD buy order refused. Run /resume to lift the halt and retry.` |
-| Closing / cancelling | always allowed, even when halted | n/a |
-| Fail closed | bad JSON, missing config, guard error | `RISK GUARD BLOCKED: hook input is not valid JSON. Order refused (fail closed)` |
+## How the risk guard works
 
-The guard runs **before** the MCP call. A blocked order never reaches cTrader.
+1. **Claude Code calls the hook first.** Before any tool whose name ends in `place_…order` or `amend_…` runs,
+   under any MCP server prefix, Claude Code pipes the call (`tool_name`, `tool_input`) into `risk_guard.py`.
+   The order hasn't been sent anywhere yet.
+2. **Static checks** against [`config/risk.json`](config/risk.json):
+
+   | Rule | Limit |
+   |---|---|
+   | Allowed symbols | EURUSD, GBPUSD, USDJPY, XAUUSD |
+   | Max size per order | 0.1 lots FX · **0.01 lots XAUUSD** (units are converted with each symbol's lot size) |
+   | Stop loss and take profit | both required |
+   | Max stop distance | 50 pips FX · 300 pips XAUUSD |
+   | Reward:risk | `takeProfitPips / stopLossPips` ≥ 1.5 |
+   | `HALT` file present | no new orders, no size/entry changes to pending orders |
+
+3. **Live checks** (read-only lookups through the same local MCP server):
+   - **Risk in €** = SL pips × pip value × lots, using live EURUSD (and USDJPY for yen pairs). Must be ≤ **€10**.
+   - **Exposure** (new orders): at most **2** open positions and pending orders combined, and the open risk of all
+     of them to their SL, plus the new order, must be ≤ **€20**. An open trade without an SL, or one that can't be
+     priced, blocks new orders, because total risk would be unknown.
+   - **Amends** are checked against the **real** position or pending order: SL/TP can't be removed, the SL
+     can't be moved further from entry, and max stop, R:R and € risk are re-checked from the real entry.
+     Pure tightening is always allowed, because it only reduces risk.
+4. **Decision.** If every check passes, the hook prints nothing and the call goes on to cTrader. Otherwise it
+   returns a `deny` with one short line, writes the block to `logs/audit.jsonl`, and Claude follows the rulebook:
+   explain, fix, ask for "go", retry once.
+5. **Fail closed.** Unreadable input, missing config, a failed lookup, an unknown order tool, or a guard crash
+   all mean **block**. If the JSON `deny` can't be written, it falls back to exit code 2.
+6. **No side doors.**
+   - Closing and cancelling are always allowed (risk-reducing).
+   - `startPlugin` is denied, because cBots trade outside Claude Code.
+   - `bash_guard.py` and deny rules stop Claude from calling the MCP server directly with curl,
+     `Invoke-WebRequest` or scripts.
+
+What you see on screen:
+```
+RISK GUARD BLOCKED: no stop loss on EURUSD buy. Add a stop loss and retry.
+RISK GUARD BLOCKED: 0.5 lots on GBPUSD is over the 0.1 lot cap. Cut size to 0.1 lots or less and retry.
+RISK GUARD BLOCKED: risk €18.41 on EURUSD buy is over the €10 limit. Cut size or tighten the stop and retry.
+RISK GUARD BLOCKED: 2 positions/orders already open (max 2). Close or cancel one first and retry.
+RISK GUARD BLOCKED: 5000p stop on EURUSD is over the 50p max. Use a stop of 50p or less and retry.
+RISK GUARD BLOCKED: R:R 1.00 on USDJPY buy is under 1.5. Widen TP to at least 45 pips or tighten SL and retry.
+RISK GUARD BLOCKED: amend moves the SL further from entry on position #309046349 (20p → 32p). Keep it or tighten it and retry.
+RISK GUARD BLOCKED: trading HALTED, new EURUSD buy order refused. Run /resume to lift the halt and retry.
+RISK GUARD BLOCKED: direct cTrader MCP access (port 9876 is the cTrader MCP server). Use the mcp__ctrader__ tools.
+```
+
+**Second layer in cTrader:** cTrader Windows → **Settings → MCP Server → "Require confirmation for trading
+operations"**. With it ticked, cTrader itself asks you to confirm every trade the MCP server receives.
 
 ---
 
@@ -77,7 +122,8 @@ The guard runs **before** the MCP call. A blocked order never reaches cTrader.
 
 **You need:** cTrader Windows with a **demo** account, Claude Code, and Python 3.10+ (`pytest` for the tests).
 
-1. **Enable cTrader's local MCP server** in cTrader Windows and check it listens on `127.0.0.1:9876`:
+1. **cTrader:** Settings → MCP Server → enable the local MCP server and **"Allow trading via MCP"**. Optionally
+   tick "Require confirmation for trading operations". Check that the server is reachable:
    ```powershell
    Test-NetConnection 127.0.0.1 -Port 9876   # TcpTestSucceeded : True
    ```
@@ -86,18 +132,12 @@ The guard runs **before** the MCP call. A blocked order never reaches cTrader.
    cd ctrader-ai-desk
    python -m pip install pytest
    ```
-3. **Start Claude Code** in the folder (`claude`). Approve the `ctrader` MCP server from `.mcp.json` when asked.
-   Then check:
-   - `/mcp` → `ctrader` connected
-   - `/hooks` → `risk_guard.py` (PreToolUse) and `audit_log.py` (PostToolUse) listed
-4. **Run the tests** (offline, no cTrader needed):
-   ```powershell
-   python -m pytest -v
-   ```
-5. **Start:** `/briefing`
+3. **Start Claude Code** in the folder (`claude`). Approve the `ctrader` MCP server from `.mcp.json`, then check that
+   `/mcp` shows `ctrader` connected and `/hooks` lists `risk_guard.py`, `bash_guard.py` and `audit_log.py`.
+4. **Run `/preflight`.** It checks everything below and prints `READY` or a list of problems.
 
-If your MCP server uses a different port, edit `.mcp.json`. If your broker's symbol specs differ, update
-`symbols` in `config/risk.json` from `get_symbol_details`.
+If your server uses a different port, edit `.mcp.json` (the guard reads the URL from there). If your broker's
+symbol specs differ, update `symbols` in `config/risk.json` from `get_symbol_details`.
 
 ---
 
@@ -105,63 +145,79 @@ If your MCP server uses a different port, edit `.mcp.json`. If your broker's sym
 
 | Command | What it does | Places trades? |
 |---|---|---|
-| `/briefing` | Account, positions, exposure, HALT status, news, key levels on the allowed symbols | No |
-| `/scan` | Compares the 4 symbols (trend, RSI, ATR, levels, spread) and picks the best setup, or "no trade" | No |
+| `/preflight` | Demo account, market open with fresh quotes, flat book, no HALT, symbols resolve, hooks registered, tests pass → `READY` or problems | No |
+| `/reset-logs` | Moves `logs/*.jsonl` and `logs/journal.md` to `logs/archive/<timestamp>/` for a clean recording | No |
+| `/briefing` | Account, positions, exposure, HALT status, news, key levels on the desk symbols (EURUSD, GBPUSD) | No |
+| `/scan` | Compares the desk symbols (trend, RSI, ATR, levels, spread) and picks the best setup, or "no trade" | No |
 | `/plan-trade <SYMBOL>` | Opens the chart, adds EMA 20/50 + RSI, draws S/R and a risk-reward box, proposes entry/SL/TP/size/R:R | After **"go"** |
 | `/manage` | Suggests break-even, trailing stop or partial close per position by R multiple | After **"go"** |
+| `/demo-block [SYMBOL]` | Submits an order with **no stop loss** → guard blocks it → fixed and resubmitted | After **"go"** |
 | `/halt [reason]` | Creates `HALT`: the guard refuses all new orders | No |
 | `/resume` | Deletes `HALT` | No |
 | `/flatten` | Lists everything, then closes all positions and cancels pending orders | After **"go"** |
 | `/review [date]` | Trades, win/loss, R multiples, expectancy, and the guard blocks of the day | No |
-| `/demo-block [SYMBOL]` | Submits an order with **no stop loss** → guard blocks it → fixed and resubmitted | After **"go"** ×2 |
 
 Every executed, amended or closed trade is written to `logs/journal.md` (human-readable) and `logs/audit.jsonl`
 (machine log, including every guard block).
 
+**A recording run:** `/preflight` → `/reset-logs` → `/briefing` → `/scan` → `/plan-trade EURUSD` → `/demo-block` →
+`/halt` + an order attempt → `/resume` → `/manage` → `/flatten` → `/review`.
+
 ---
 
-## Tests
+## Testing
+
+**Offline:** 96 pytest cases pipe fake hook JSON into the real hook scripts. Each runs in an isolated temp folder,
+against a **fake in-process MCP server** that serves prices, positions and pending orders. No cTrader, no orders.
 
 ```powershell
 python -m pytest -v
 ```
 
-32 tests pipe fake hook JSON into the real hook scripts, each in an isolated temp folder. No cTrader connection,
-no orders. They cover: no SL, no TP, oversized volume in lots and in units (including gold's 100-unit lot), bad
-symbol, HALT present, valid order, close/cancel while halted, R:R below and exactly at the minimum, amends that
-remove an SL, `startPlugin`, five kinds of malformed input, a UTF-8 BOM (as piped by Windows PowerShell),
-missing config, and both audit-log paths.
+They cover every rule above, plus: exposure limits (count, total € risk, pending orders, break-even, open trade
+without SL), units vs lots (gold's 100-unit lot), live € risk with USD and JPY conversion,
+amends against real positions and orders (widen/tighten/remove/unknown), any MCP server prefix, unknown order
+tools, the shell guard (curl, Invoke-WebRequest, python, false-positive checks), fail-closed paths (bad JSON,
+missing config, lookup down, no price), a cp1252 console, broken stdout falling back to exit 2, and the audit trail.
 
-You can also try the guard by hand:
+**Live:** the guard was red-teamed on a cTrader demo account. Every case, its result before and after the fix,
+and the fix itself are in **[docs/live-test-report.md](docs/live-test-report.md)**.
 
+Try the guard by hand (PowerShell):
 ```powershell
-'{"tool_name":"mcp__ctrader__place_market_order","tool_input":{"symbolName":"EURUSD","side":"buy","volume":0.05,"volumeType":"lots","takeProfitPips":40}}' | python .claude/hooks/risk_guard.py; $LASTEXITCODE
-# RISK GUARD BLOCKED: no stop loss on EURUSD buy. Add a stop loss and retry.
-# 2
+'{"tool_name":"mcp__ctrader__place_market_order","tool_input":{"symbolName":"EURUSD","side":"buy","volume":0.01,"volumeType":"lots","takeProfitPips":40}}' | python .claude/hooks/risk_guard.py
+# {"decision": "block", "reason": "RISK GUARD BLOCKED: no stop loss on EURUSD buy. Add a stop loss and retry.", ...}
 ```
 
 ---
 
 ## Known limits
 
-- `amend_order` / `amend_position` don't carry a symbol, so the symbol whitelist is only checked on new orders.
-- `amend_position` takes absolute prices with no entry price, so R:R isn't checked there. Removing an SL/TP still is.
-- Size-changing `amend_order` calls must use `volumeType: "lots"`. Units are refused there because the symbol is unknown.
-- cBots started inside cTrader trade outside Claude Code, so no hook can see them. That's why `startPlugin` is denied.
-- The guard limits risk per order. It doesn't track total exposure, daily loss or the number of open trades.
+- **The cTrader local MCP server has no authentication.** Any local program can call it. The shell guard is a
+  text match, so a script written to a file first, or an obfuscated URL, can evade it. CLAUDE.md forbids this, and
+  cTrader's "Require confirmation for trading operations" is the backstop. The shell guard can also produce false
+  positives on commands that merely *mention* the port or `/mcp`.
+- **The guard needs the MCP server for prices and lookups.** If it's down, new orders and amends are blocked, which
+  is fail closed. Closing and cancelling are never blocked.
+- **Hook settings reload with a short delay.** Right after editing `.claude/settings.json`, the old hooks can apply
+  for a moment.
+- Some brokers' demo feeds don't stream every symbol (XAUUSD had no live quote in testing). `/preflight` flags it.
 
 ## Project layout
 
 ```
-.mcp.json                       cTrader local MCP server
-CLAUDE.md                       desk rulebook
-config/risk.json                limits + symbol specs
-docs/ctrader-tools.md           MCP tool reference
-.claude/settings.json           permissions + hooks
-.claude/hooks/risk_guard.py     PreToolUse guard
-.claude/hooks/audit_log.py      PostToolUse audit
-.claude/commands/*.md           slash commands
+.mcp.json                          cTrader local MCP server (single source of the URL)
+CLAUDE.md                          desk rulebook
+config/risk.json                   limits + symbol specs
+docs/ctrader-tools.md              MCP tool reference
+docs/live-test-report.md           live red-team results
+.claude/settings.json              permissions + hooks
+.claude/hooks/risk_guard.py        PreToolUse order/amend guard
+.claude/hooks/ctrader_lookup.py    read-only lookups for the guard
+.claude/hooks/bash_guard.py        PreToolUse shell guard
+.claude/hooks/audit_log.py         PostToolUse audit
+.claude/commands/*.md              slash commands
 .claude/skills/ctrader-risk-math/  pip math + sizing
-tests/test_risk_guard.py        offline hook tests
-logs/                           journal.md, audit.jsonl (gitignored)
+tests/test_risk_guard.py           offline hook tests (fake MCP server)
+logs/                              journal.md, audit.jsonl, archive/ (gitignored)
 ```

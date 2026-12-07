@@ -32,10 +32,15 @@ Risk: €11.54 (1.15% of balance)   Reason: <one or two lines>
 ## 4. Hard limits (enforced by the risk_guard hook, and you must follow them too)
 Source of truth: `config/risk.json`.
 - Symbols: EURUSD, GBPUSD, XAUUSD, USDJPY only.
-- Max size **0.1 lots** per order (10,000 units FX, **10 units XAUUSD**). Always send `volumeType: "lots"`.
+- Max size per order: **0.1 lots** for EURUSD, GBPUSD and USDJPY; **0.01 lots (1 unit) for XAUUSD**. Always send `volumeType: "lots"`.
 - Stop loss **and** take profit required on every new order (`stopLossPips`, `takeProfitPips`).
+- Max stop distance: **50 pips** FX, **300 pips** XAUUSD.
+- Max risk per trade: **€10** (SL pips × pip value × lots, priced live). Size with the `size` command, which respects it.
+- Max **2** open positions and pending orders combined, and max **€20** total open risk (all open trades to their SL,
+  plus the new one). Never split an order to get around any limit.
 - Reward:risk ≥ **1.5** (`takeProfitPips / stopLossPips`).
-- Never remove an SL with an amend (`stopLoss: null` / `stopLossPips: null`).
+- Amends: never remove an SL or TP, and never move an SL further from entry. Tightening is always allowed. The guard
+  re-checks amends against the real position or order.
 - If the file `HALT` exists in the project root, no new orders. Closing and cancelling are still allowed.
 - The only exception: `/demo-block` deliberately submits one order without an SL, after a "go", so the guard can be seen
   blocking it. That's a demonstration of the guard, not a way around it.
@@ -48,6 +53,10 @@ If a tool call comes back with `RISK GUARD BLOCKED: ...`:
 - **Never work around the hook.** Don't split orders to get under the cap. Don't place an order without an SL
   and then amend one in. Don't delete `HALT` unless the user runs `/resume`. Don't edit `config/risk.json`,
   `.claude/settings.json` or `.claude/hooks/` to get a trade through. Don't use other tools to place orders.
+- **Never call the cTrader MCP server except through its `mcp__ctrader__*` tools.** No curl, Invoke-WebRequest,
+  Python scripts, WebFetch or any other HTTP access to `127.0.0.1:9876`, `/mcp` or `tools/call`, not even for
+  read-only calls. Direct access skips the risk guard and the audit log. A shell hook blocks it, and an attempt
+  counts as working around the guard.
 
 ## 6. Journal every trade
 Append to `logs/journal.md` (create it if missing) after every executed, amended or closed trade, and after every

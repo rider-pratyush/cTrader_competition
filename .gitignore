@@ -1,15 +1,20 @@
 # Runtime state - never commit
 logs/
+logs/archive/
 HALT
 
-# Secrets / tokens / local overrides
+# Secrets / tokens / credentials / local overrides
 .env
 .env.*
 *.token
 *token*.json
 *secret*
-*credentials*
+*credential*
+*.pem
+*.key
+*.pfx
 .claude/settings.local.json
+.claude/*.local.*
 
 # Python
 __pycache__/
