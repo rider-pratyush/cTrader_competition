@@ -100,7 +100,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^mcp__.+__(place_\\w*order|amend_\\w*|startPlugin)$",
+        "matcher": "^mcp__(ctrader[\\w-]*__.+|.+__(place_\\w*order|amend_\\w*|startPlugin|\\w*(reverse|duplicate|scale|increase|execute|command|run_)\\w*))$",
         "hooks": [
           {
             "type": "command",

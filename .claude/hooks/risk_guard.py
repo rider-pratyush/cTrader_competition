@@ -11,9 +11,13 @@ Tools are recognised by their SUFFIX, so the guard works under any MCP server na
 
 New orders:  allowed symbol, per-symbol lot cap, SL + TP required, SL <= max_sl_pips, R:R >= min,
              risk in EUR <= max_risk_eur (priced live, read-only).
+             Account: max_open_positions (positions + pending orders) and max_total_risk_eur.
 Amends:      checked against the REAL position/order (read-only lookup): no removing SL/TP, no moving
-             the SL further from entry, and max_sl_pips / R:R / max_risk_eur re-checked. Pure SL
-             tightening is always allowed because it only reduces risk.
+             the SL further from entry, no symbol/side/foreign fields, and lot cap / max_sl_pips / R:R /
+             max_risk_eur / max_total_risk_eur re-checked. An entry move on a pending order assumes the worse
+             of "SL/TP keep their prices" and "SL/TP keep their pips". Pure SL tightening is always allowed.
+Other tools: every cTrader tool reaches this hook; only the reviewed ones (REVIEWED_SAFE) pass. Unknown
+             tools are refused (fail closed).
 HALT file:   no new orders, no size/entry changes to pending orders. Closing/cancelling always allowed.
 Fail closed: bad input, missing config, lookup failure, unknown order tool, or any error -> block.
 """
@@ -34,6 +38,33 @@ RISK_REDUCING = {"close_position", "close_position_partial", "close_all_position
                  "cancel_order", "cancel_all_pending_orders", "stopPlugin"}
 FORBIDDEN = {"startPlugin": "cBots trade outside the guard"}
 ORDERISH = re.compile(r"^(place_\w*order|amend_\w*)$")  # unknown tools of this shape -> fail closed
+# Fields each amend tool may carry. Anything else (symbolName, side, volume on a position...) is refused:
+# an amend can never change what is traded or in which direction.
+AMEND_FIELDS = {
+    "amend_order": {"orderId", "entryPrice", "volume", "volumeType", "stopLossPips", "takeProfitPips", "expiration"},
+    "amend_position": {"positionId", "stopLoss", "takeProfit"},
+}
+# cTrader MCP tools reviewed in docs/ctrader-tools.md that can't open or increase exposure.
+# Every other tool that reaches this hook (a new or renamed server tool) is refused: fail closed.
+REVIEWED_SAFE = {
+    # read-only
+    "get_accounts_list", "get_balance", "get_account_statistics", "get_positions", "get_pending_orders",
+    "get_order_history", "get_deals", "get_spot_prices", "get_symbol_details", "get_symbol_sessions",
+    "get_symbols", "get_trendbars", "calculate_margin", "get_news", "get_server_time", "get_price_alerts",
+    "get_watchlists", "listAvailableIndicators", "listChartIndicators", "getIndicatorValues", "list_charts",
+    "get_active_chart", "get_chart_objects", "get_chart_viewport", "list_chart_templates", "list_workspaces",
+    "get_current_app", "get_layout_mode", "get_asp_tab", "get_trade_watch_tab", "get_market_watch_panel",
+    "listPlugins",
+    # chart / UI / watchlists / alerts (no order path)
+    "open_chart", "close_chart", "focus_chart", "change_chart_symbol", "change_chart_timeframe", "zoom_chart",
+    "scroll_chart", "addChartIndicator", "removeChartIndicator", "update_indicator_parameters",
+    "add_chart_object", "update_chart_object", "delete_chart_object", "clear_chart_objects",
+    "apply_chart_template", "save_chart_template", "delete_chart_template", "load_workspace", "save_workspace",
+    "delete_workspace", "set_layout_mode", "set_asp_tab", "set_trade_watch_tab", "set_market_watch_panel",
+    "switch_app", "show_notification", "create_watchlist", "add_symbol_to_watchlist",
+    "remove_symbol_from_watchlist", "rename_watchlist", "delete_watchlist", "create_price_alert",
+    "delete_price_alert",
+}
 EPS = Decimal("0.05")  # pips of tolerance when comparing SL distances (float noise from prices)
 
 
@@ -217,29 +248,38 @@ def open_risk_eur(ctx, item, kind):
     return ctx.risk_eur(sym, sl_pips, lots) if sl_pips > 0 else Decimal(0)  # SL at/through entry = no risk
 
 
+def read_book(ctx, what="New orders"):
+    try:
+        return ctx.market.positions(), ctx.market.orders()
+    except LookupFailed as e:
+        raise Block(f"can't read open exposure ({e}). {what} refused (fail closed)")
+
+
+def total_risk_check(ctx, pos, ords, new_risk, skip_order=None, what="new"):
+    max_total = ctx.cfg.get("max_total_risk_eur")
+    if max_total is None:
+        return []
+    ords = [o for o in ords if skip_order is None or str(first(o, "id", "orderId")) != str(skip_order)]
+    open_risk = sum((open_risk_eur(ctx, p, "position") for p in pos), Decimal(0)) + \
+                sum((open_risk_eur(ctx, o, "order") for o in ords), Decimal(0))
+    cap = D(max_total, "max_total_risk_eur")
+    if open_risk + new_risk > cap:
+        return [(f"total risk €{f(open_risk + new_risk, '0.01')} would exceed the €{f(cap, '0.01')} limit "
+                 f"(open €{f(open_risk, '0.01')} + {what} €{f(new_risk, '0.01')})",
+                 "Cut size or close a trade")]
+    return []
+
+
 def exposure_check(ctx, sym, lots, sl):
     cfg = ctx.cfg
     max_open = cfg.get("max_open_positions")
-    max_total = cfg.get("max_total_risk_eur")
-    if max_open is None and max_total is None:
+    if max_open is None and cfg.get("max_total_risk_eur") is None:
         return []
-    try:
-        pos, ords = ctx.market.positions(), ctx.market.orders()
-    except LookupFailed as e:
-        raise Block(f"can't read open exposure ({e}). New orders refused (fail closed)")
+    pos, ords = read_book(ctx)
     n = len(pos) + len(ords)
     if max_open is not None and n >= int(max_open):
         return [(f"{n} positions/orders already open (max {int(max_open)})", "Close or cancel one first")]
-    if max_total is not None:
-        open_risk = sum((open_risk_eur(ctx, p, "position") for p in pos), Decimal(0)) + \
-                    sum((open_risk_eur(ctx, o, "order") for o in ords), Decimal(0))
-        new_risk = ctx.risk_eur(sym, sl, lots)
-        cap = D(max_total, "max_total_risk_eur")
-        if open_risk + new_risk > cap:
-            return [(f"total risk €{f(open_risk + new_risk, '0.01')} would exceed the €{f(cap, '0.01')} limit "
-                     f"(open €{f(open_risk, '0.01')} + new €{f(new_risk, '0.01')})",
-                     "Cut size or close a trade")]
-    return []
+    return total_risk_check(ctx, pos, ords, ctx.risk_eur(sym, sl, lots))
 
 
 # ---------------------------------------------------------------- amends
@@ -261,9 +301,19 @@ def first(o, *keys):
     return None
 
 
+def foreign_fields(tool, ti, ref, fix):
+    extra = sorted(set(ti) - AMEND_FIELDS[tool])
+    if extra:
+        return [(f"an amend can't change {', '.join(extra)} on {ref}", fix)]
+    return []
+
+
 def check_amend_position(ctx, ti):
     pid = ti.get("positionId")
     ref = f"position #{pid}"
+    bad = foreign_fields("amend_position", ti, ref, "Close it and open a new trade instead")
+    if bad:
+        return bad
     if "stopLoss" in ti and ti["stopLoss"] is None and ctx.cfg.get("require_stop_loss", True):
         return [(f"amend removes the stop loss on {ref}", "Keep a stop loss")]
     if "takeProfit" in ti and ti["takeProfit"] is None and ctx.cfg.get("require_take_profit", True):
@@ -321,6 +371,9 @@ def check_amend_position(ctx, ti):
 def check_amend_order(ctx, ti):
     oid = ti.get("orderId")
     ref = f"order #{oid}"
+    bad = foreign_fields("amend_order", ti, ref, "Cancel it and place a new order instead")
+    if bad:
+        return bad
     if ctx.halted and (ti.get("volume") is not None or ti.get("entryPrice") is not None):
         return [(f"trading HALTED, can't change size or entry on {ref}",
                  "Only SL/TP changes or cancels while halted")]
@@ -352,24 +405,60 @@ def check_amend_order(ctx, ti):
         return [(f"amend moves the SL further from entry on {ref} ({f(cur_sl)}p → {f(new_sl)}p)",
                  "Keep it or tighten it")]
 
+    cur_lots = D(first(o, "volumeInUnits"), "volumeInUnits") / Decimal(str(spec["lot_size"]))
     if ti.get("volume") is not None:
         vol = D(ti["volume"], "volume")
         if vol <= 0:
             return [("volume must be positive", "Fix the volume")]
         lots = to_lots(spec, vol, ti.get("volumeType"))
     else:
-        lots = D(first(o, "volumeInUnits"), "volumeInUnits") / Decimal(str(spec["lot_size"]))
+        lots = cur_lots
 
+    cur_tp = D(cur_tp, "takeProfitPips") if cur_tp is not None else None
     eff_sl = new_sl if new_sl is not None else cur_sl
-    eff_tp = new_tp if new_tp is not None else (D(cur_tp, "takeProfitPips") if cur_tp is not None else None)
+    eff_tp = new_tp if new_tp is not None else cur_tp
 
     only_tighten = (new_sl is not None and cur_sl is not None and new_sl < cur_sl
                     and all(ti.get(k) is None for k in ("takeProfitPips", "volume", "entryPrice")))
     if only_tighten:
         return []
+
+    # Entry move: the broker may keep the SL/TP at their PRICES (distance changes) or at their PIPS.
+    # Assume the worse of the two for each: the larger stop distance and the smaller target distance.
+    if ti.get("entryPrice") is not None:
+        new_entry = D(ti["entryPrice"], "entryPrice")
+        if new_entry <= 0:
+            return [(f"entryPrice must be a positive price on {ref}", "Fix the entry")]
+        if side not in ("buy", "sell"):
+            raise Block(f"{ref} has unknown side. Amend refused (fail closed)")
+        sgn, pip = (1 if side == "buy" else -1), Decimal(str(spec["pip_size"]))
+        cur_entry = D(first(o, "targetPrice", "limitPrice", "stopPrice", "entryPrice"), "order entry price")
+        if new_sl is None and cur_sl is not None:
+            px = first(o, "stopLossPrice")
+            px = D(px, "stopLossPrice") if px is not None else cur_entry - sgn * cur_sl * pip
+            dist = (new_entry - px) * sgn / pip
+            if dist <= 0:
+                return [(f"moving entry to {new_entry} puts the entry past the stop loss on {ref}",
+                         "Cancel it and place a new order")]
+            eff_sl = max(cur_sl, dist)
+        if new_tp is None and cur_tp is not None:
+            px = first(o, "takeProfitPrice")
+            px = D(px, "takeProfitPrice") if px is not None else cur_entry + sgn * cur_tp * pip
+            dist = (px - new_entry) * sgn / pip
+            if dist <= 0:
+                return [(f"moving entry to {new_entry} puts the entry past the take profit on {ref}",
+                         "Cancel it and place a new order")]
+            eff_tp = min(cur_tp, dist)
+
     v = limit_checks(ctx, sym, label, lots, eff_sl, eff_tp)
     if not v:
         v += risk_check(ctx, sym, label, lots, eff_sl)
+    if not v and eff_sl:
+        new_risk = ctx.risk_eur(sym, eff_sl, lots)
+        old_risk = ctx.risk_eur(sym, cur_sl, cur_lots) if cur_sl else None
+        if old_risk is None or new_risk > old_risk:  # amend adds risk: re-check the account total
+            pos, ords = read_book(ctx, "Amend")
+            v += total_risk_check(ctx, pos, ords, new_risk, skip_order=oid, what=f"#{oid}")
     return v
 
 
@@ -395,10 +484,12 @@ def evaluate(raw: str, root: Path):
         return True, "", tool, ti
     if name in FORBIDDEN:
         return False, f"{name} is not allowed ({FORBIDDEN[name]})", tool, ti
+    if name in REVIEWED_SAFE:
+        return True, "", tool, ti
     if name not in CREATE and name not in MODIFY:
         if ORDERISH.match(name):
             return False, f"unknown order tool {name}. Refused (fail closed)", tool, ti
-        return True, "", tool, ti
+        return False, f"{name} is not on the reviewed tool list. Refused (fail closed)", tool, ti
 
     try:
         cfg = load_cfg(root)

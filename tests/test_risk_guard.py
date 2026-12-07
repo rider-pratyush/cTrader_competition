@@ -56,7 +56,8 @@ BOOK_POSITIONS = [
 ]
 BOOK_ORDERS = [
             {"id": 9, "symbolName": "EURUSD", "tradeSide": "Sell", "orderType": "Limit", "volumeInUnits": 1000,
-             "targetPrice": 1.0895, "stopLossPips": 20, "takeProfitPips": 40},
+             "targetPrice": 1.0895, "stopLossPips": 20, "takeProfitPips": 40,
+             "stopLossPrice": 1.0915, "takeProfitPrice": 1.0855},
             {"id": 10, "symbolName": "XAUUSD", "tradeSide": "Buy", "orderType": "Limit", "volumeInUnits": 1,
              "targetPrice": 3700, "stopLossPips": 300, "takeProfitPips": 600},
 ]
@@ -414,6 +415,94 @@ def test_amend_order_size_change_blocked_when_halted(proj, book):
     blocked(guard(proj, "amend_order", orderId=9, volume=0.05, volumeType="lots"), "HALTED")
 
 
+# --- amend_order: volume, entry moves, symbol/side (checked against the real order)
+
+def order9(units=1000, **over):
+    o = dict(BOOK_ORDERS[0], volumeInUnits=units)
+    o.update(over)
+    return o
+
+
+def test_amend_order_volume_to_half_lot_blocked(proj, book):  # case 1
+    blocked(guard(proj, "amend_order", orderId=9, volume=0.5, volumeType="lots"), "0.5 lots on EURUSD is over the 0.1")
+
+
+def test_amend_order_volume_over_risk_cap_blocked(proj, book):  # case 1: 0.06 lot x 20p = €11.05
+    blocked(guard(proj, "amend_order", orderId=9, volume=0.06, volumeType="lots"), "risk €11.05", "€10 limit")
+
+
+def test_amend_order_volume_over_total_risk_blocked(proj):  # case 1: open €11.05 + order now €9.21 = €20.25
+    STATE["positions"], STATE["orders"] = [pos(1, units=6000)], [order9()]
+    blocked(guard(proj, "amend_order", orderId=9, volume=0.05, volumeType="lots"),
+            "total risk €20.25 would exceed the €20 limit", "open €11.05 + #9 €9.21")
+
+
+def test_amend_order_volume_within_total_risk_allowed(proj):
+    STATE["positions"], STATE["orders"] = [pos(1, units=5000)], [order9()]
+    allowed(guard(proj, "amend_order", orderId=9, volume=0.05, volumeType="lots"))  # €9.21 + €9.21
+
+
+def test_amend_order_entry_move_sl_over_max_blocked(proj, book):  # case 2: SL stays at 1.0915 -> 55p
+    blocked(guard(proj, "amend_order", orderId=9, entryPrice=1.0860), "55p stop on EURUSD is over the 50p max")
+
+
+def test_amend_order_entry_move_risk_over_cap_blocked(proj):  # case 2: 0.03 lot, SL 20p -> 40p = €11.05
+    STATE["orders"] = [order9(units=3000)]
+    blocked(guard(proj, "amend_order", orderId=9, entryPrice=1.0875, takeProfitPips=80), "risk €11.05")
+
+
+def test_amend_order_entry_move_breaks_rr_blocked(proj, book):  # case 2: SL 35p, TP 25p
+    blocked(guard(proj, "amend_order", orderId=9, entryPrice=1.0880), "R:R 0.71")
+
+
+def test_amend_order_entry_past_sl_blocked(proj, book):
+    blocked(guard(proj, "amend_order", orderId=9, entryPrice=1.0920), "puts the entry past the stop loss")
+
+
+def test_amend_order_entry_move_with_fresh_sl_tp_allowed(proj, book):
+    allowed(guard(proj, "amend_order", orderId=9, entryPrice=1.0880, stopLossPips=20, takeProfitPips=40))
+
+
+def test_amend_order_entry_move_without_sl_price_uses_target(proj):  # server omits stopLossPrice
+    o = order9(); del o["stopLossPrice"]; del o["takeProfitPrice"]
+    STATE["orders"] = [o]
+    blocked(guard(proj, "amend_order", orderId=9, entryPrice=1.0860), "55p stop")
+
+
+@pytest.mark.parametrize("extra", [{"symbolName": "GBPUSD"}, {"side": "buy"}, {"tradeSide": "Buy"}])
+def test_amend_order_symbol_or_side_change_blocked(proj, book, extra):  # case 3
+    blocked(guard(proj, "amend_order", orderId=9, stopLossPips=15, **extra), "can't change", "Cancel")
+
+
+@pytest.mark.parametrize("extra", [{"symbolName": "GBPUSD"}, {"side": "sell"}, {"volume": 0.5}])
+def test_amend_position_symbol_side_volume_change_blocked(proj, book, extra):
+    blocked(guard(proj, "amend_position", positionId=7, stopLoss=1.0880, **extra), "can't change")
+
+
+# --- any cTrader tool that isn't on the reviewed list fails closed
+
+@pytest.mark.parametrize("tool", ["reverse_position", "duplicate_order", "scale_in_position",
+                                  "increase_position", "run_command", "execute_chart_action"])
+def test_unreviewed_ctrader_tool_blocked(proj, tool):
+    blocked(guard(proj, tool, positionId=7), "not on the reviewed tool list", "fail closed")
+
+
+@pytest.mark.parametrize("tool", ["get_spot_prices", "open_chart", "add_chart_object", "create_price_alert",
+                                  "close_position", "cancel_order"])
+def test_reviewed_ctrader_tools_pass(proj, tool):
+    allowed(guard(proj, tool, symbolName="EURUSD"))
+
+
+def test_settings_matcher_routes_every_ctrader_tool_to_guard():
+    s = json.loads((ROOT / ".claude" / "settings.json").read_text())
+    pre = s["hooks"]["PreToolUse"][0]["matcher"]
+    for t in ["mcp__ctrader__reverse_position", "mcp__ctrader__get_spot_prices", "mcp__ctrader-demo__anything",
+              "mcp__x__reverse_position", "mcp__x__duplicate_order", "mcp__x__scale_in"]:
+        assert re.search(pre, t), t
+    for t in ["mcp__claude-artifacts__guide", "mcp__x__get_quotes", "Bash"]:
+        assert not re.search(pre, t), t
+
+
 # --- gap: any MCP server prefix
 
 @pytest.mark.parametrize("tool", ["mcp__ctrader-demo__place_market_order",
@@ -439,7 +528,7 @@ def test_settings_matcher_covers_any_prefix():
               "mcp__plugin_ctrader_ctrader__amend_position", "mcp__ctrader__startPlugin"]:
         assert re.search(pre, t), t
         assert re.search(post, t), t
-    for t in ["mcp__ctrader__close_position", "mcp__ctrader__get_positions", "mcp__ctrader__close_chart"]:
+    for t in ["mcp__claude-artifacts__guide", "mcp__x__close_position", "mcp__x__get_positions"]:
         assert not re.search(pre, t), t
 
 
