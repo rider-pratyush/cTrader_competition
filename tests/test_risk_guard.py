@@ -36,6 +36,10 @@ def reset_state():
         positions=[],
         orders=[],
         calls=[],
+        sessions=0,        # initialize count
+        deleted=[],        # session ids closed with HTTP DELETE
+        expire_once=False, # 404 the next tools/call (session expired), as a real server would
+        always_404=False,  # every request 404s
     )
 
 
@@ -71,12 +75,22 @@ class FakeMCP(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_DELETE(self):
+        STATE["deleted"].append(self.headers.get("Mcp-Session-Id"))
+        self._send(None, 200)
+
     def do_POST(self):
         msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if STATE["always_404"]:
+            return self._send(None, 404)
         if "id" not in msg:
             return self._send(None, 202)
         if msg["method"] == "initialize":
+            STATE["sessions"] += 1
             return self._send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+        if STATE["expire_once"]:
+            STATE["expire_once"] = False
+            return self._send(None, 404)
         name, args = msg["params"]["name"], msg["params"].get("arguments", {})
         STATE["calls"].append(name)
         if name == "get_spot_prices" and args.get("symbolName") in STATE["prices"]:
@@ -540,6 +554,22 @@ def test_closing_allowed_at_max_open(proj):
     STATE["positions"] = [pos(1), pos(2)]
     allowed(guard(proj, "close_position", positionId=1))
     allowed(guard(proj, "cancel_all_pending_orders"))
+
+
+def test_guard_closes_its_mcp_session(proj):
+    allowed(guard(proj, "place_market_order", **market()))
+    assert STATE["sessions"] == 1 and STATE["deleted"] == ["fake-session"]
+
+
+def test_expired_session_404_retries_once_with_fresh_session(proj):
+    STATE["expire_once"] = True
+    allowed(guard(proj, "place_market_order", **market()))
+    assert STATE["sessions"] == 2
+
+
+def test_persistent_404_fails_closed(proj):
+    STATE["always_404"] = True
+    blocked(guard(proj, "place_market_order", **market()), "HTTP 404", "fail closed")
 
 
 def test_halt_reason_wins_over_exposure(proj):

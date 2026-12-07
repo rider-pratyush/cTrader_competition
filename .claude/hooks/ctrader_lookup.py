@@ -8,6 +8,7 @@ The server URL comes from the project's .mcp.json (mcpServers.ctrader.url), so t
 Any failure raises LookupFailed. The guard treats that as "block" (fail closed).
 """
 import json
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -59,12 +60,37 @@ class Client:
                 return _parse(r.read().decode("utf-8", "replace"))
         except LookupFailed:
             raise
+        except urllib.error.HTTPError as e:
+            err = LookupFailed(f"cTrader MCP returned HTTP {e.code}")
+            err.status = e.code
+            raise err
         except Exception as e:
             raise LookupFailed(f"cTrader MCP unreachable ({type(e).__name__})")
 
-    def _rpc(self, method, params):
+    def close(self):
+        """End the MCP session (spec: HTTP DELETE with the session id) so hook runs don't leak sessions."""
+        if not self.sid:
+            return
+        try:
+            req = urllib.request.Request(self.url, method="DELETE", headers={"Mcp-Session-Id": self.sid})
+            urllib.request.urlopen(req, timeout=2).close()
+        except Exception:
+            pass  # best effort; the guard's decision is already made
+        self.sid = None
+
+    def _rpc(self, method, params, _retried=False):
         self._id += 1
-        msg = self._post({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        try:
+            msg = self._post({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        except LookupFailed as e:
+            # MCP spec: HTTP 404 on a request with a session id means the session is gone.
+            # Start one fresh session and retry once; anything else fails closed.
+            if getattr(e, "status", None) == 404 and self.sid and method != "initialize" and not _retried:
+                self.sid = None
+                self.connect()
+                return self._rpc(method, params, _retried=True)
+            step = params.get("name", method) if isinstance(params, dict) else method
+            raise LookupFailed(f"{e} on {step}")
         if not isinstance(msg, dict) or "error" in msg or "result" not in msg:
             raise LookupFailed(f"bad MCP reply to {method}")
         return msg["result"]
@@ -99,8 +125,13 @@ class Market:
 
     def _client(self):
         if self._c is None:
-            self._c = Client(server_url(self.root)).connect()
+            self._c = Client(server_url(self.root))
+            self._c.connect()
         return self._c
+
+    def close(self):
+        if self._c is not None:
+            self._c.close()
 
     def mid(self, symbol: str):
         if symbol not in self._px:

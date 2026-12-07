@@ -415,6 +415,8 @@ def evaluate(raw: str, root: Path):
             v = check_amend_order(ctx, ti)
     except Block as b:
         v = [(str(b), "")]
+    finally:
+        ctx.market.close()  # end the read-only MCP session; never affects the decision
     if not v:
         return True, "", tool, ti
     if len(v) == 1:
