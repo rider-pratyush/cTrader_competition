@@ -10,4 +10,4 @@ Resume the desk. Only this command, run by me, may remove the halt.
 2. Delete it: `python -c "import pathlib;pathlib.Path('HALT').unlink(missing_ok=True)"`
 3. Confirm it's gone: `python -c "import pathlib;print(pathlib.Path('HALT').exists())"` should print False.
 4. Append `## <UTC time>: DESK RESUMED` to `logs/journal.md`.
-5. Reply in one line: "✅ Trading resumed. Risk guard limits still apply (symbols, 0.1 lot cap, SL+TP, R:R ≥ 1.5)."
+5. Reply in one line: "✅ Trading resumed. Risk guard limits still apply (symbols, lot caps, SL+TP, max SL, €10 per trade, max 2 open, €20 total, R:R ≥ 1.5)."

@@ -24,6 +24,7 @@ Run from the project root (works in PowerShell and bash):
 Get the bids with `get_spot_prices`. If you skip it, values are in the quote currency, so say so.
 
 Rules:
-- `size` rounds **down** to the volume step and never exceeds `max_volume` (0.1 lot).
+- `size` rounds **down** to the volume step. It never exceeds the symbol's `max_volume_lots` (0.1 FX, 0.01 gold)
+  or `max_risk_eur` (€10), and it reports `sl_within_max` against `max_sl_pips` (50 FX / 300 gold).
 - The order tools take `stopLossPips` / `takeProfitPips`. Pass the `rr` output straight through.
 - Always send `volumeType: "lots"` with the lots value from `size`.

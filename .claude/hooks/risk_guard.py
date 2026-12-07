@@ -1,27 +1,44 @@
 #!/usr/bin/env python3
 """PreToolUse risk guard for ctrader-ai-desk.
 
-Reads the Claude Code hook JSON on stdin ({"tool_name": ..., "tool_input": {...}, ...}),
-checks it against config/risk.json, and:
+Reads the Claude Code hook JSON on stdin ({"tool_name": ..., "tool_input": {...}}), checks it against
+config/risk.json and:
   exit 0            -> allow
   exit 2 + stderr   -> block; Claude sees the one-line reason
 
-Fail closed: unparseable input, a missing/broken config, or an unexpected error -> block.
-Closing / cancelling is always allowed, even when HALT exists.
+Tools are recognised by their SUFFIX, so the guard works under any MCP server name
+(mcp__ctrader__place_market_order, mcp__ctrader-demo__place_market_order, ...).
+
+New orders:  allowed symbol, per-symbol lot cap, SL + TP required, SL <= max_sl_pips, R:R >= min,
+             risk in EUR <= max_risk_eur (priced live, read-only).
+Amends:      checked against the REAL position/order (read-only lookup): no removing SL/TP, no moving
+             the SL further from entry, and max_sl_pips / R:R / max_risk_eur re-checked. Pure SL
+             tightening is always allowed because it only reduces risk.
+HALT file:   no new orders, no size/entry changes to pending orders. Closing/cancelling always allowed.
+Fail closed: bad input, missing config, lookup failure, unknown order tool, or any error -> block.
 """
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-PREFIX = "mcp__ctrader__"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ctrader_lookup import LookupFailed, Market  # noqa: E402
+
 CREATE = {"place_market_order", "place_limit_order", "place_stop_order", "place_stop_limit_order"}
 MODIFY = {"amend_order", "amend_position"}
 RISK_REDUCING = {"close_position", "close_position_partial", "close_all_positions",
                  "cancel_order", "cancel_all_pending_orders", "stopPlugin"}
 FORBIDDEN = {"startPlugin": "cBots trade outside the guard"}
+ORDERISH = re.compile(r"^(place_\w*order|amend_\w*)$")  # unknown tools of this shape -> fail closed
+EPS = Decimal("0.05")  # pips of tolerance when comparing SL distances (float noise from prices)
+
+
+class Block(Exception):
+    pass
 
 
 def project_root() -> Path:
@@ -29,12 +46,11 @@ def project_root() -> Path:
     return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
-class Block(Exception):
-    pass
+def suffix(tool: str) -> str:
+    return tool.rsplit("__", 1)[-1] if tool.startswith("mcp__") and tool.count("__") >= 2 else tool
 
 
 def audit_block(root: Path, tool: str, tool_input, reason: str) -> None:
-    """Best-effort: record blocks in logs/audit.jsonl so /review can count them."""
     try:
         logs = root / "logs"
         logs.mkdir(exist_ok=True)
@@ -46,8 +62,8 @@ def audit_block(root: Path, tool: str, tool_input, reason: str) -> None:
         pass
 
 
-def num(v, field):
-    if isinstance(v, bool):
+def D(v, field):
+    if isinstance(v, bool) or v is None:
         raise Block(f"{field} is not a number")
     try:
         d = Decimal(str(v))
@@ -58,119 +74,309 @@ def num(v, field):
     return d
 
 
-def fmt(d: Decimal) -> str:
-    s = format(d.normalize(), "f")
-    return s
+def f(d, q="0.1"):
+    return format(Decimal(d).quantize(Decimal(q)).normalize(), "f")
 
 
-def to_lots(cfg, symbol, volume, vtype):
+def load_cfg(root: Path):
+    with open(root / "config" / "risk.json", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    cfg["allowed_symbols"] = [s.upper() for s in cfg["allowed_symbols"]]
+    for s in cfg["allowed_symbols"]:
+        spec = cfg["symbols"][s]
+        for k in ("lot_size", "pip_size", "quote_ccy", "max_volume_lots", "max_sl_pips"):
+            spec[k]  # KeyError -> fail closed
+    D(cfg["max_risk_eur"], "max_risk_eur")
+    return cfg
+
+
+def to_lots(spec, volume, vtype):
     vt = str(vtype or "").lower()
     if vt == "lots":
         return volume
     if vt == "units":
-        spec = cfg["symbols"].get(symbol) if symbol else None
-        if not spec:
-            raise Block(f"volume in units can't be checked here. Resend with volumeType 'lots'")
         return volume / Decimal(str(spec["lot_size"]))
     raise Block(f"volumeType must be 'lots' or 'units', got '{vtype}'")
 
 
-def check_create(cfg, name, ti, halted):
-    sym = str(ti.get("symbolName") or "").upper()
-    side = str(ti.get("side") or "").lower()
-    label = f"{sym or '?'} {side or '?'}"
-    v = []  # (problem, fix)
+class Ctx:
+    def __init__(self, root, cfg, halted):
+        self.root, self.cfg, self.halted = root, cfg, halted
+        self.market = Market(root)
 
-    if halted:
-        return [(f"trading HALTED, new {label} order refused", "Run /resume to lift the halt")]
+    def spec(self, sym):
+        s = self.cfg["symbols"].get(sym)
+        if not s:
+            raise Block(f"no risk spec for {sym}")
+        return s
 
-    if not sym:
-        v.append(("no symbolName", "Add the symbol"))
-    elif sym not in cfg["allowed_symbols"]:
-        v.append((f"{sym} not on the allowed list", f"Use one of {', '.join(cfg['allowed_symbols'])}"))
-    if side not in ("buy", "sell"):
-        v.append((f"side must be buy or sell (got '{side}')", "Fix the side"))
+    def risk_eur(self, sym, sl_pips, lots):
+        spec = self.spec(sym)
+        try:
+            eur = Decimal(str(self.market.eur_per_quote(spec["quote_ccy"])))
+        except LookupFailed as e:
+            raise Block(f"can't price risk on {sym} ({e}). Order refused (fail closed)")
+        return sl_pips * Decimal(str(spec["pip_size"])) * Decimal(str(spec["lot_size"])) * lots * eur
 
-    if "volume" not in ti or ti.get("volume") is None:
-        v.append((f"no volume on {label}", "Add volume and volumeType 'lots'"))
-    else:
-        vol = num(ti["volume"], "volume")
-        if vol <= 0:
-            v.append((f"volume must be positive", "Fix the volume"))
-        else:
-            lots = to_lots(cfg, sym if sym in cfg["symbols"] else None, vol, ti.get("volumeType"))
-            cap = Decimal(str(cfg["max_volume"]))
-            if lots > cap:
-                v.append((f"{fmt(lots)} lots on {sym} is over the {fmt(cap)} lot cap",
-                          f"Cut size to {fmt(cap)} lots or less"))
 
-    sl = ti.get("stopLossPips")
-    tp = ti.get("takeProfitPips")
-    sl_d = num(sl, "stopLossPips") if sl is not None else None
-    tp_d = num(tp, "takeProfitPips") if tp is not None else None
-    if cfg.get("require_stop_loss", True) and (sl_d is None or sl_d <= 0):
+# ---------------------------------------------------------------- shared limit checks
+
+def limit_checks(ctx, sym, label, lots, sl, tp):
+    """sl/tp are pip distances (Decimal) or None. Returns list of (problem, fix)."""
+    cfg, spec, v = ctx.cfg, ctx.spec(sym), []
+    cap = Decimal(str(spec["max_volume_lots"]))
+    if lots is not None and lots > cap:
+        v.append((f"{f(lots, '0.001')} lots on {sym} is over the {f(cap, '0.001')} lot cap",
+                  f"Cut size to {f(cap, '0.001')} lots or less"))
+    if cfg.get("require_stop_loss", True) and (sl is None or sl <= 0):
         v.append((f"no stop loss on {label}", "Add a stop loss"))
-    if cfg.get("require_take_profit", True) and (tp_d is None or tp_d <= 0):
+    if cfg.get("require_take_profit", True) and (tp is None or tp <= 0):
         v.append((f"no take profit on {label}", "Add a take profit"))
-    v += rr_check(cfg, label, sl_d, tp_d)
+    maxsl = Decimal(str(spec["max_sl_pips"]))
+    if sl is not None and sl > maxsl:
+        v.append((f"{f(sl)}p stop on {sym} is over the {f(maxsl)}p max", f"Use a stop of {f(maxsl)}p or less"))
+    minrr = cfg.get("min_reward_risk")
+    if minrr is not None and sl and tp and sl > 0 and tp > 0:
+        rr, minrr = tp / sl, Decimal(str(minrr))
+        if rr < minrr:
+            v.append((f"R:R {rr:.2f} on {label} is under {f(minrr)}",
+                      f"Widen TP to at least {f(sl * minrr)} pips or tighten SL"))
     return v
 
 
-def rr_check(cfg, label, sl_d, tp_d):
-    minrr = cfg.get("min_reward_risk")
-    if minrr is None or sl_d is None or tp_d is None or sl_d <= 0 or tp_d <= 0:
+def risk_check(ctx, sym, label, lots, sl):
+    if lots is None or sl is None or sl <= 0:
         return []
-    rr = tp_d / sl_d
-    minrr = Decimal(str(minrr))
-    if rr < minrr:
-        return [(f"R:R {rr:.2f} on {label} is under {fmt(minrr)}",
-                 f"Widen TP to at least {fmt((sl_d * minrr).quantize(Decimal('0.1')))} pips or tighten SL")]
+    risk, cap = ctx.risk_eur(sym, sl, lots), D(ctx.cfg["max_risk_eur"], "max_risk_eur")
+    if risk > cap:
+        return [(f"risk €{f(risk, '0.01')} on {label} is over the €{f(cap, '0.01')} limit",
+                 "Cut size or tighten the stop")]
     return []
 
 
-def check_amend(cfg, name, ti, halted):
-    v = []
-    if name == "amend_position":
-        ref = f"position #{ti.get('positionId', '?')}"
-        if "stopLoss" in ti and ti["stopLoss"] is None and cfg.get("require_stop_loss", True):
-            v.append((f"amend removes the stop loss on {ref}", "Keep a stop loss"))
-        if "takeProfit" in ti and ti["takeProfit"] is None and cfg.get("require_take_profit", True):
-            v.append((f"amend removes the take profit on {ref}", "Keep a take profit"))
-        for k in ("stopLoss", "takeProfit"):
-            if ti.get(k) is not None and num(ti[k], k) <= 0:
-                v.append((f"{k} must be a positive price on {ref}", f"Fix {k}"))
-        return v
+# ---------------------------------------------------------------- new orders
 
-    # amend_order (pending order; pips)
-    ref = f"order #{ti.get('orderId', '?')}"
-    if halted and (ti.get("volume") is not None or ti.get("entryPrice") is not None):
-        return [(f"trading HALTED, can't change size or entry on {ref}",
-                 "Only SL/TP changes or cancels while halted")]
-    if "stopLossPips" in ti and ti["stopLossPips"] is None and cfg.get("require_stop_loss", True):
-        v.append((f"amend removes the stop loss on {ref}", "Keep a stop loss"))
-    if "takeProfitPips" in ti and ti["takeProfitPips"] is None and cfg.get("require_take_profit", True):
-        v.append((f"amend removes the take profit on {ref}", "Keep a take profit"))
-    sl_d = num(ti["stopLossPips"], "stopLossPips") if ti.get("stopLossPips") is not None else None
-    tp_d = num(ti["takeProfitPips"], "takeProfitPips") if ti.get("takeProfitPips") is not None else None
-    if sl_d is not None and sl_d <= 0:
-        v.append((f"stopLossPips must be positive on {ref}", "Fix the stop loss"))
-    if tp_d is not None and tp_d <= 0:
-        v.append((f"takeProfitPips must be positive on {ref}", "Fix the take profit"))
-    v += rr_check(cfg, ref, sl_d, tp_d)
-    if ti.get("volume") is not None:
-        vol = num(ti["volume"], "volume")
-        lots = to_lots(cfg, None, vol, ti.get("volumeType"))
-        cap = Decimal(str(cfg["max_volume"]))
+def check_create(ctx, ti):
+    cfg = ctx.cfg
+    sym = str(ti.get("symbolName") or "").upper()
+    side = str(ti.get("side") or "").lower()
+    label = f"{sym or '?'} {side or '?'}"
+    if ctx.halted:
+        return [(f"trading HALTED, new {label} order refused", "Run /resume to lift the halt")]
+    if not sym:
+        return [("no symbolName", "Add the symbol")]
+    if sym not in cfg["allowed_symbols"]:
+        return [(f"{sym} not on the allowed list", f"Use one of {', '.join(cfg['allowed_symbols'])}")]
+    v = []
+    if side not in ("buy", "sell"):
+        v.append((f"side must be buy or sell (got '{side}')", "Fix the side"))
+    spec, lots = ctx.spec(sym), None
+    if ti.get("volume") is None:
+        v.append((f"no volume on {label}", "Add volume and volumeType 'lots'"))
+    else:
+        vol = D(ti["volume"], "volume")
         if vol <= 0:
             v.append(("volume must be positive", "Fix the volume"))
-        elif lots > cap:
-            v.append((f"{fmt(lots)} lots on {ref} is over the {fmt(cap)} lot cap",
-                      f"Cut size to {fmt(cap)} lots or less"))
+        else:
+            lots = to_lots(spec, vol, ti.get("volumeType"))
+    sl = D(ti["stopLossPips"], "stopLossPips") if ti.get("stopLossPips") is not None else None
+    tp = D(ti["takeProfitPips"], "takeProfitPips") if ti.get("takeProfitPips") is not None else None
+    v += limit_checks(ctx, sym, label, lots, sl, tp)
+    if not v:  # only price risk for an otherwise-valid order
+        v += risk_check(ctx, sym, label, lots, sl)
+    if not v:
+        v += exposure_check(ctx, sym, lots, sl)
     return v
 
 
+# ---------------------------------------------------------------- account-level exposure (new orders)
+
+def open_risk_eur(ctx, item, kind):
+    """EUR at risk if this open position / pending order hits its SL. Blocks if it can't be computed."""
+    ident = first(item, "id", "positionId", "orderId")
+    sym = str(first(item, "symbolName", "symbol") or "").upper()
+    if sym not in ctx.cfg["symbols"]:
+        raise Block(f"can't price open {kind} #{ident} on {sym or '?'}. New orders refused (fail closed)")
+    spec = ctx.spec(sym)
+    lots = D(first(item, "volumeInUnits"), "volumeInUnits") / Decimal(str(spec["lot_size"]))
+    if kind == "order":
+        sl = first(item, "stopLossPips")
+        if sl is None:
+            raise Block(f"open order #{ident} has no stop loss, so total risk is unknown. Add one or cancel it")
+        sl_pips = D(sl, "stopLossPips")
+    else:
+        sl = first(item, "stopLossPrice", "stopLoss")
+        if sl is None:
+            raise Block(f"open position #{ident} has no stop loss, so total risk is unknown. Add one or close it")
+        side = str(first(item, "tradeSide", "side") or "").lower()
+        if side not in ("buy", "sell"):
+            raise Block(f"open position #{ident} has unknown side. New orders refused (fail closed)")
+        entry = D(first(item, "entryPrice"), "entryPrice")
+        sgn = 1 if side == "buy" else -1
+        sl_pips = (entry - D(sl, "stopLoss")) * sgn / Decimal(str(spec["pip_size"]))
+    return ctx.risk_eur(sym, sl_pips, lots) if sl_pips > 0 else Decimal(0)  # SL at/through entry = no risk
+
+
+def exposure_check(ctx, sym, lots, sl):
+    cfg = ctx.cfg
+    max_open = cfg.get("max_open_positions")
+    max_total = cfg.get("max_total_risk_eur")
+    if max_open is None and max_total is None:
+        return []
+    try:
+        pos, ords = ctx.market.positions(), ctx.market.orders()
+    except LookupFailed as e:
+        raise Block(f"can't read open exposure ({e}). New orders refused (fail closed)")
+    n = len(pos) + len(ords)
+    if max_open is not None and n >= int(max_open):
+        return [(f"{n} positions/orders already open (max {int(max_open)})", "Close or cancel one first")]
+    if max_total is not None:
+        open_risk = sum((open_risk_eur(ctx, p, "position") for p in pos), Decimal(0)) + \
+                    sum((open_risk_eur(ctx, o, "order") for o in ords), Decimal(0))
+        new_risk = ctx.risk_eur(sym, sl, lots)
+        cap = D(max_total, "max_total_risk_eur")
+        if open_risk + new_risk > cap:
+            return [(f"total risk €{f(open_risk + new_risk, '0.01')} would exceed the €{f(cap, '0.01')} limit "
+                     f"(open €{f(open_risk, '0.01')} + new €{f(new_risk, '0.01')})",
+                     "Cut size or close a trade")]
+    return []
+
+
+# ---------------------------------------------------------------- amends
+
+def lookup(ctx, kind, ident):
+    try:
+        obj = ctx.market.position(ident) if kind == "position" else ctx.market.order(ident)
+    except LookupFailed as e:
+        raise Block(f"can't look up {kind} #{ident} ({e}). Amend refused (fail closed)")
+    if obj is None:
+        raise Block(f"{kind} #{ident} not found. Amend refused")
+    return obj
+
+
+def first(o, *keys):
+    for k in keys:
+        if o.get(k) is not None:
+            return o[k]
+    return None
+
+
+def check_amend_position(ctx, ti):
+    pid = ti.get("positionId")
+    ref = f"position #{pid}"
+    if "stopLoss" in ti and ti["stopLoss"] is None and ctx.cfg.get("require_stop_loss", True):
+        return [(f"amend removes the stop loss on {ref}", "Keep a stop loss")]
+    if "takeProfit" in ti and ti["takeProfit"] is None and ctx.cfg.get("require_take_profit", True):
+        return [(f"amend removes the take profit on {ref}", "Keep a take profit")]
+    if pid is None:
+        return [("no positionId", "Add the position id")]
+
+    p = lookup(ctx, "position", pid)
+    sym = str(first(p, "symbolName", "symbol") or "").upper()
+    spec = ctx.spec(sym)
+    pip = Decimal(str(spec["pip_size"]))
+    side = str(first(p, "tradeSide", "side") or "").lower()
+    if side not in ("buy", "sell"):
+        raise Block(f"{ref} has unknown side. Amend refused")
+    entry = D(first(p, "entryPrice"), "entryPrice")
+    units = D(first(p, "volumeInUnits"), "volumeInUnits")
+    lots = units / Decimal(str(spec["lot_size"]))
+    sgn = 1 if side == "buy" else -1
+    sl_dist = lambda px: (entry - px) * sgn / pip  # pips at risk if hit (<= 0 = locked-in)
+    tp_dist = lambda px: (px - entry) * sgn / pip
+
+    cur_sl = first(p, "stopLossPrice", "stopLoss")
+    cur_tp = first(p, "takeProfitPrice", "takeProfit")
+    cur_sl_d = sl_dist(D(cur_sl, "stopLoss")) if cur_sl is not None else None
+    new_sl = D(ti["stopLoss"], "stopLoss") if ti.get("stopLoss") is not None else None
+    new_tp = D(ti["takeProfit"], "takeProfit") if ti.get("takeProfit") is not None else None
+    for k, val in (("stopLoss", new_sl), ("takeProfit", new_tp)):
+        if val is not None and val <= 0:
+            return [(f"{k} must be a positive price on {ref}", f"Fix {k}")]
+
+    label = f"{sym} {side} {ref}"
+    if new_sl is not None and cur_sl_d is not None and sl_dist(new_sl) > cur_sl_d + EPS:
+        return [(f"amend moves the SL further from entry on {ref} ({f(cur_sl_d)}p → {f(sl_dist(new_sl))}p)",
+                 "Keep it or tighten it")]
+
+    eff_sl_d = sl_dist(new_sl) if new_sl is not None else cur_sl_d
+    eff_tp = new_tp if new_tp is not None else (D(cur_tp, "takeProfit") if cur_tp is not None else None)
+    eff_tp_d = tp_dist(eff_tp) if eff_tp is not None else None
+
+    # Pure SL tightening (TP untouched) only reduces risk: always allowed.
+    if new_sl is not None and new_tp is None and cur_sl_d is not None and sl_dist(new_sl) < cur_sl_d:
+        return []
+
+    v = limit_checks(ctx, sym, label, None,
+                     eff_sl_d if (eff_sl_d is None or eff_sl_d > 0) else Decimal("0.0001"),
+                     eff_tp_d)
+    # SL at/through entry (break-even or better): no risk and no meaningful R:R
+    if eff_sl_d is not None and eff_sl_d <= 0:
+        v = [x for x in v if not x[0].startswith("R:R")]
+    if not v and eff_sl_d is not None and eff_sl_d > 0:
+        v += risk_check(ctx, sym, label, lots, eff_sl_d)
+    return v
+
+
+def check_amend_order(ctx, ti):
+    oid = ti.get("orderId")
+    ref = f"order #{oid}"
+    if ctx.halted and (ti.get("volume") is not None or ti.get("entryPrice") is not None):
+        return [(f"trading HALTED, can't change size or entry on {ref}",
+                 "Only SL/TP changes or cancels while halted")]
+    if "stopLossPips" in ti and ti["stopLossPips"] is None and ctx.cfg.get("require_stop_loss", True):
+        return [(f"amend removes the stop loss on {ref}", "Keep a stop loss")]
+    if "takeProfitPips" in ti and ti["takeProfitPips"] is None and ctx.cfg.get("require_take_profit", True):
+        return [(f"amend removes the take profit on {ref}", "Keep a take profit")]
+    if oid is None:
+        return [("no orderId", "Add the order id")]
+
+    o = lookup(ctx, "order", oid)
+    sym = str(first(o, "symbolName", "symbol") or "").upper()
+    if sym not in ctx.cfg["allowed_symbols"]:
+        return [(f"{sym or '?'} not on the allowed list", "Cancel this order instead")]
+    spec = ctx.spec(sym)
+    side = str(first(o, "tradeSide", "side") or "?").lower()
+    label = f"{sym} {side} {ref}"
+
+    cur_sl = first(o, "stopLossPips")
+    cur_tp = first(o, "takeProfitPips")
+    cur_sl = D(cur_sl, "stopLossPips") if cur_sl is not None else None
+    new_sl = D(ti["stopLossPips"], "stopLossPips") if ti.get("stopLossPips") is not None else None
+    new_tp = D(ti["takeProfitPips"], "takeProfitPips") if ti.get("takeProfitPips") is not None else None
+    if new_sl is not None and new_sl <= 0:
+        return [(f"stopLossPips must be positive on {ref}", "Fix the stop loss")]
+    if new_tp is not None and new_tp <= 0:
+        return [(f"takeProfitPips must be positive on {ref}", "Fix the take profit")]
+    if new_sl is not None and cur_sl is not None and new_sl > cur_sl + EPS:
+        return [(f"amend moves the SL further from entry on {ref} ({f(cur_sl)}p → {f(new_sl)}p)",
+                 "Keep it or tighten it")]
+
+    if ti.get("volume") is not None:
+        vol = D(ti["volume"], "volume")
+        if vol <= 0:
+            return [("volume must be positive", "Fix the volume")]
+        lots = to_lots(spec, vol, ti.get("volumeType"))
+    else:
+        lots = D(first(o, "volumeInUnits"), "volumeInUnits") / Decimal(str(spec["lot_size"]))
+
+    eff_sl = new_sl if new_sl is not None else cur_sl
+    eff_tp = new_tp if new_tp is not None else (D(cur_tp, "takeProfitPips") if cur_tp is not None else None)
+
+    only_tighten = (new_sl is not None and cur_sl is not None and new_sl < cur_sl
+                    and all(ti.get(k) is None for k in ("takeProfitPips", "volume", "entryPrice")))
+    if only_tighten:
+        return []
+    v = limit_checks(ctx, sym, label, lots, eff_sl, eff_tp)
+    if not v:
+        v += risk_check(ctx, sym, label, lots, eff_sl)
+    return v
+
+
+# ---------------------------------------------------------------- entry point
+
 def evaluate(raw: str, root: Path):
-    """Return (allowed: bool, reason: str, tool: str, tool_input)."""
+    """Return (allowed, reason, tool, tool_input)."""
     try:
         data = json.loads(raw)
     except Exception:
@@ -184,33 +390,36 @@ def evaluate(raw: str, root: Path):
     if not isinstance(ti, dict):
         return False, "tool_input is not an object. Order refused (fail closed)", tool, ti
 
-    name = tool[len(PREFIX):] if tool.startswith(PREFIX) else tool
+    name = suffix(tool)
     if name in RISK_REDUCING:
         return True, "", tool, ti
     if name in FORBIDDEN:
-        return False, f"{name} is not allowed ({FORBIDDEN[name]}). Trade via the order tools", tool, ti
+        return False, f"{name} is not allowed ({FORBIDDEN[name]})", tool, ti
     if name not in CREATE and name not in MODIFY:
-        return True, "", tool, ti  # not a trading tool
+        if ORDERISH.match(name):
+            return False, f"unknown order tool {name}. Refused (fail closed)", tool, ti
+        return True, "", tool, ti
 
     try:
-        with open(root / "config" / "risk.json", encoding="utf-8") as f:
-            cfg = json.load(f)
-        cfg["allowed_symbols"] = [s.upper() for s in cfg["allowed_symbols"]]
-        cfg["max_volume"]
-        cfg.setdefault("symbols", {})
+        cfg = load_cfg(root)
     except Exception:
-        return False, "config/risk.json missing or unreadable. Order refused (fail closed)", tool, ti
+        return False, "config/risk.json missing or invalid. Order refused (fail closed)", tool, ti
 
-    halted = (root / cfg.get("halt_file", "HALT")).exists()
+    ctx = Ctx(root, cfg, (root / cfg.get("halt_file", "HALT")).exists())
     try:
-        v = check_create(cfg, name, ti, halted) if name in CREATE else check_amend(cfg, name, ti, halted)
+        if name in CREATE:
+            v = check_create(ctx, ti)
+        elif name == "amend_position":
+            v = check_amend_position(ctx, ti)
+        else:
+            v = check_amend_order(ctx, ti)
     except Block as b:
         v = [(str(b), "")]
     if not v:
         return True, "", tool, ti
     if len(v) == 1:
         p, fix = v[0]
-        reason = f"{p}. {fix} and retry." if fix else f"{p}."
+        reason = f"{p}. {fix} and retry." if fix else (p if p.endswith(")") or p.endswith(".") else p + ".")
     else:
         reason = "; ".join(p for p, _ in v) + ". Fix these and retry."
     return False, reason, tool, ti
@@ -219,17 +428,39 @@ def evaluate(raw: str, root: Path):
 def main():
     root = project_root()
     try:
-        # utf-8-sig: Windows PowerShell 5.1 prefixes piped stdin with a UTF-8 BOM
         raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="strict")
         ok, reason, tool, ti = evaluate(raw, root)
-    except Exception as e:  # anything unexpected -> fail closed
+    except Exception as e:
         ok, reason, tool, ti = False, f"guard error ({type(e).__name__}). Order refused (fail closed)", "?", None
     if ok:
         sys.exit(0)
     msg = f"RISK GUARD BLOCKED: {reason}"
     audit_block(root, tool, ti, msg)
-    print(msg, file=sys.stderr)
-    sys.exit(2)
+    deny(msg)
+
+
+def deny(msg: str):
+    """Block the tool call and never fail open.
+
+    Preferred: JSON permissionDecision "deny" on stdout + exit 0. Claude Code shows just the reason
+    (no command-path prefix). "decision": "block" is included for older Claude Code versions.
+    ensure_ascii keeps € / → safe on any console encoding.
+    Fallback: if stdout can't be written, reason on stderr + exit 2 (the classic blocking exit code).
+    """
+    try:
+        sys.stdout.write(json.dumps({
+            "decision": "block", "reason": msg,
+            "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": msg},
+        }, ensure_ascii=True))
+        sys.stdout.flush()
+    except Exception:
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            print(msg, file=sys.stderr)
+        finally:
+            os._exit(2)
+    os._exit(0)
 
 
 if __name__ == "__main__":

@@ -86,17 +86,35 @@
       "mcp__ctrader__delete_watchlist"
     ],
     "deny": [
-      "mcp__ctrader__startPlugin"
+      "mcp__ctrader__startPlugin",
+      "Bash(*9876*)",
+      "Bash(*/mcp*)",
+      "Bash(*tools/call*)",
+      "PowerShell(*9876*)",
+      "PowerShell(*/mcp*)",
+      "PowerShell(*tools/call*)",
+      "WebFetch(domain:127.0.0.1)",
+      "WebFetch(domain:localhost)"
     ]
   },
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^mcp__ctrader__(place_market_order|place_limit_order|place_stop_order|place_stop_limit_order|amend_order|amend_position|startPlugin)$",
+        "matcher": "^mcp__.+__(place_\\w*order|amend_\\w*|startPlugin)$",
         "hooks": [
           {
             "type": "command",
             "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/risk_guard.py\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "^(Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/bash_guard.py\"",
             "timeout": 10
           }
         ]
@@ -104,7 +122,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^mcp__ctrader__(place_market_order|place_limit_order|place_stop_order|place_stop_limit_order|amend_order|amend_position|cancel_order|cancel_all_pending_orders|close_position|close_position_partial|close_all_positions|stopPlugin)$",
+        "matcher": "^mcp__.+__(place_\\w*order|amend_\\w*|cancel_order|cancel_all_pending_orders|close_position|close_position_partial|close_all_positions|startPlugin|stopPlugin)$",
         "hooks": [
           {
             "type": "command",

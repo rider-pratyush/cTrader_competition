@@ -15,7 +15,7 @@ Manage the open positions.
    - **≥ +1.5R** → **trail the SL** to the last h1 swing or 1×ATR behind price, whichever is tighter, and never
      looser than the current SL.
    - **≥ +2R** or price at a major level before TP → **partial close of 50%**: `close_position_partial`
-     {positionId, volume, volumeType "lots"}. Respect the volume step (0.01 lot FX, 0.01 lot = 1 unit XAU).
+     {positionId, volume, volumeType "lots"}. Respect the volume step (0.01 lot) and never close more than the position.
    - Position has **no SL or no TP** → flag it as a rule break and propose adding one.
    - Otherwise → **hold** and say why.
    Never propose widening an SL or removing an SL/TP.

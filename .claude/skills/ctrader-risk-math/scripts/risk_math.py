@@ -31,7 +31,7 @@ def spec(cfg, symbol):
     s = cfg["symbols"].get(symbol.upper())
     if not s:
         sys.exit(f"Unknown symbol {symbol}. Known: {', '.join(cfg['symbols'])}")
-    return {k: Decimal(str(v)) for k, v in s.items()}
+    return {k: (v if isinstance(v, str) else Decimal(str(v))) for k, v in s.items()}
 
 
 def d(x):
@@ -84,18 +84,24 @@ def cmd_size(cfg, a):
     risk_amt = d(a.balance) * d(a.risk_pct) / 100
     pv_per_lot = pip_value_quote(s, Decimal(1)) * d(a.quote_to_account)
     raw_lots = risk_amt / (d(a.sl_pips) * pv_per_lot)
+    # also never exceed the guard's max_risk_eur (only meaningful when quote_to_account is a real EUR rate)
+    max_risk = d(cfg.get("max_risk_eur", risk_amt))
+    raw_lots = min(raw_lots, max_risk / (d(a.sl_pips) * pv_per_lot))
     # snap DOWN to the volume step (1000 units FX, 1 unit XAU) -> in lots
     step_lots = (Decimal(1000) if s["lot_size"] == 100000 else Decimal(1)) / s["lot_size"]
     lots = (raw_lots / step_lots).to_integral_value(rounding=ROUND_DOWN) * step_lots
-    cap = d(cfg["max_volume"])
+    cap = s["max_volume_lots"]
     capped = lots > cap
     lots = min(lots, cap)
+    sl_ok = d(a.sl_pips) <= s["max_sl_pips"]
     print(json.dumps({
         "symbol": a.symbol.upper(), "risk_amount": float(risk_amt),
         "stopLossPips": float(d(a.sl_pips)),
         "lots": float(lots), "units": float(lots * s["lot_size"]),
         "capped_by_max_volume": capped, "max_volume_lots": float(cap),
         "actual_risk": float((lots * d(a.sl_pips) * pv_per_lot).quantize(Decimal("0.01"))),
+        "max_risk_eur": float(max_risk),
+        "sl_within_max": sl_ok, "max_sl_pips": float(s["max_sl_pips"]),
     }))
 
 

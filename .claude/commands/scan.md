@@ -4,7 +4,7 @@ description: Scan the allowed symbols, compare price action, and pick the single
 
 Scan the market for the best setup. **Read-only:** don't place anything. `/plan-trade` does that.
 
-1. Read `allowed_symbols` from `config/risk.json`.
+1. Read `desk_symbols` from `config/risk.json` (the desk's working symbols, a subset of `allowed_symbols`).
 2. Create or refresh a cTrader watchlist named **"AI Desk"** with exactly those symbols (`get_watchlists`;
    `create_watchlist` if it's missing; `add_symbol_to_watchlist` / `remove_symbol_from_watchlist` to sync).
 3. For each symbol, collect:
