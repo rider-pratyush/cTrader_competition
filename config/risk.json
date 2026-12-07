@@ -1,17 +1,19 @@
 {
   "account_mode": "demo_only",
+  "account_currency": "EUR",
   "allowed_symbols": ["EURUSD", "GBPUSD", "XAUUSD", "USDJPY"],
-
-  "max_volume": 0.1,
-  "max_volume_unit": "lots",
+  "desk_symbols": ["EURUSD", "GBPUSD"],
 
   "symbols": {
-    "EURUSD": { "lot_size": 100000, "pip_size": 0.0001, "digits": 5 },
-    "GBPUSD": { "lot_size": 100000, "pip_size": 0.0001, "digits": 5 },
-    "USDJPY": { "lot_size": 100000, "pip_size": 0.01,   "digits": 3 },
-    "XAUUSD": { "lot_size": 100,    "pip_size": 0.01,   "digits": 2 }
+    "EURUSD": { "lot_size": 100000, "pip_size": 0.0001, "digits": 5, "quote_ccy": "USD", "max_volume_lots": 0.1,  "max_sl_pips": 50 },
+    "GBPUSD": { "lot_size": 100000, "pip_size": 0.0001, "digits": 5, "quote_ccy": "USD", "max_volume_lots": 0.1,  "max_sl_pips": 50 },
+    "USDJPY": { "lot_size": 100000, "pip_size": 0.01,   "digits": 3, "quote_ccy": "JPY", "max_volume_lots": 0.1,  "max_sl_pips": 50 },
+    "XAUUSD": { "lot_size": 100,    "pip_size": 0.01,   "digits": 2, "quote_ccy": "USD", "max_volume_lots": 0.01, "max_sl_pips": 300 }
   },
 
+  "max_risk_eur": 10,
+  "max_open_positions": 2,
+  "max_total_risk_eur": 20,
   "require_stop_loss": true,
   "require_take_profit": true,
   "min_reward_risk": 1.5,
@@ -19,8 +21,11 @@
   "halt_file": "HALT",
 
   "_notes": [
-    "max_volume is in lots. For volumeType='units' the guard divides by symbols[sym].lot_size (0.1 lot = 10000 units FX, 10 units XAUUSD).",
-    "Specs taken from get_symbol_details on 2026-12-06 (Spotware demo). Re-check if the broker changes.",
-    "R:R = takeProfitPips / stopLossPips on place_* and amend_order. Not computable on amend_position (absolute prices, no entry)."
+    "allowed_symbols = what the risk guard permits. desk_symbols = what /briefing, /scan and /preflight analyse (the symbols used on camera).",
+    "max_volume_lots is per symbol. volumeType 'units' is converted with lot_size (gold: 100 units/lot, so 0.01 lot = 1 unit).",
+    "max_risk_eur = SL pips x pip_size x lot_size x lots x (quote ccy -> EUR). The guard prices it live via read-only get_spot_prices (EURUSD, plus USDJPY for JPY). No price = order blocked.",
+    "Amends are checked against the real position/order (read-only get_positions / get_pending_orders). Not found = blocked.",
+    "Exposure (new orders only): positions + pending orders must be < max_open_positions, and open risk to SL of all of them + the new order <= max_total_risk_eur. Can't read or price exposure = blocked.",
+    "Specs from get_symbol_details on 2026-12-06 (Spotware demo). Re-check if the broker changes."
   ]
 }
