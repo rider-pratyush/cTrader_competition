@@ -55,21 +55,22 @@ flowchart LR
 |---|---|---|
 | Rulebook | [`CLAUDE.md`](CLAUDE.md) | Demo only, analysis before every trade, "go" before every action, journal everything, never call the MCP server directly |
 | Limits | [`config/risk.json`](config/risk.json) | Symbols, per-symbol lot caps and max stop, €10 max risk, SL+TP, R:R ≥ 1.5, halt file |
-| Order guard | [`.claude/hooks/risk_guard.py`](.claude/hooks/risk_guard.py) | PreToolUse on every order and amend tool, under any MCP server prefix |
+| Order guard | [`.claude/hooks/risk_guard.py`](.claude/hooks/risk_guard.py) | PreToolUse on every cTrader tool, and on order/amend tools under any MCP server prefix |
 | Live lookups | [`.claude/hooks/ctrader_lookup.py`](.claude/hooks/ctrader_lookup.py) | Read-only `get_spot_prices` / `get_positions` / `get_pending_orders` for the guard |
 | Shell guard | [`.claude/hooks/bash_guard.py`](.claude/hooks/bash_guard.py) | PreToolUse on Bash/PowerShell: blocks direct HTTP to the MCP server |
 | Audit | [`.claude/hooks/audit_log.py`](.claude/hooks/audit_log.py) | PostToolUse: one JSON line per trading call → `logs/audit.jsonl` |
 | Permissions | [`.claude/settings.json`](.claude/settings.json) | Read/chart tools auto-allowed, trading tools ask, `startPlugin` and direct HTTP denied |
 | Math | [`.claude/skills/ctrader-risk-math/`](.claude/skills/ctrader-risk-math/SKILL.md) | Pips, R:R, pip value, position size within all limits |
-| Tool map | [`docs/ctrader-tools.md`](docs/ctrader-tools.md) | All 81 cTrader MCP tools, grouped, with field units |
+| Tool map | [`docs/ctrader-tools.md`](docs/ctrader-tools.md) | All 78 cTrader MCP tools, grouped, with field units, and which ones can add exposure |
 
 ---
 
 ## How the risk guard works
 
-1. **Claude Code calls the hook first.** Before any tool whose name ends in `place_…order` or `amend_…` runs,
-   under any MCP server prefix, Claude Code pipes the call (`tool_name`, `tool_input`) into `risk_guard.py`.
-   The order hasn't been sent anywhere yet.
+1. **Claude Code calls the hook first.** Before any cTrader tool runs, and before any tool on any MCP server whose
+   name looks like an order (`place_…order`, `amend_…`, reverse, duplicate, scale…), Claude Code pipes the call
+   (`tool_name`, `tool_input`) into `risk_guard.py`. The order hasn't been sent anywhere yet. Read-only and chart
+   tools that were reviewed pass straight through; a tool nobody reviewed is blocked.
 2. **Static checks** against [`config/risk.json`](config/risk.json):
 
    | Rule | Limit |
@@ -88,6 +89,8 @@ flowchart LR
      priced, blocks new orders, because total risk would be unknown.
    - **Amends** are checked against the **real** position or pending order: SL/TP can't be removed, the SL
      can't be moved further from entry, and max stop, R:R and € risk are re-checked from the real entry.
+     Size and entry changes on a pending order also re-check the lot cap and the €20 account total; an entry move
+     assumes the worse of "SL/TP keep their prices" and "keep their pips". An amend can't carry a symbol or side.
      Pure tightening is always allowed, because it only reduces risk.
 4. **Decision.** If every check passes, the hook prints nothing and the call goes on to cTrader. Otherwise it
    returns a `deny` with one short line, writes the block to `logs/audit.jsonl`, and Claude follows the rulebook:
@@ -167,7 +170,7 @@ Every executed, amended or closed trade is written to `logs/journal.md` (human-r
 
 ## Testing
 
-**Offline:** 96 pytest cases pipe fake hook JSON into the real hook scripts. Each runs in an isolated temp folder,
+**Offline:** 125 pytest cases pipe fake hook JSON into the real hook scripts. Each runs in an isolated temp folder,
 against a **fake in-process MCP server** that serves prices, positions and pending orders. No cTrader, no orders.
 
 ```powershell
@@ -176,8 +179,8 @@ python -m pytest -v
 
 They cover every rule above, plus: exposure limits (count, total € risk, pending orders, break-even, open trade
 without SL), units vs lots (gold's 100-unit lot), live € risk with USD and JPY conversion,
-amends against real positions and orders (widen/tighten/remove/unknown), any MCP server prefix, unknown order
-tools, the shell guard (curl, Invoke-WebRequest, python, false-positive checks), fail-closed paths (bad JSON,
+amends against real positions and orders (widen/tighten/remove/unknown, size, entry moves, symbol/side fields,
+account total), any MCP server prefix, unknown order tools and unreviewed cTrader tools, the shell guard (curl, Invoke-WebRequest, python, false-positive checks), fail-closed paths (bad JSON,
 missing config, lookup down, no price), a cp1252 console, broken stdout falling back to exit 2, and the audit trail.
 
 **Live:** the guard was red-teamed on a cTrader demo account. Every case, its result before and after the fix,

@@ -2,23 +2,25 @@
 
 | | |
 |---|---|
-| Date | 2026-12-07 (10:42–14:56 UTC) |
+| Date | 2026-12-07 (10:42–16:06 UTC) |
 | Account | cTrader **DEMO**: Spotware, Hedged, EUR, leverage 1:100 (`isLive: false`, checked via `get_accounts_list` before trading) |
 | Balance | €1,000.00 → €999.29 (−€0.71 across 7 test positions, mostly commission) |
 | Test size | 0.01 lots for every order that was meant to execute |
-| Offline suite | `python -m pytest -v` → **96 passed** |
+| Offline suite | `python -m pytest -v` → **125 passed** |
 
 ## What the hooks cover
 
-**`risk_guard.py`** (PreToolUse) runs on any MCP server prefix. The matcher is `^mcp__.+__(place_\w*order|amend_\w*|startPlugin)$`, and the script matches on the tool-name suffix.
+**`risk_guard.py`** (PreToolUse) runs on **every** cTrader tool and on order-like tools under any MCP server prefix. The matcher is `^mcp__(ctrader[\w-]*__.+|.+__(place_\w*order|amend_\w*|startPlugin|\w*(reverse|duplicate|scale|increase|execute|command|run_)\w*))$`, and the script matches on the tool-name suffix. Only the reviewed tools pass; see the Step 6 exposure review.
 
 | Tool suffix | Group | Guard behaviour |
 |---|---|---|
 | `place_market_order`, `place_limit_order`, `place_stop_order`, `place_stop_limit_order` | order-creating | Allowed symbol; per-symbol lot cap; SL **and** TP required; SL ≤ max pips; R:R ≥ 1.5; risk ≤ €10 (priced live); no new orders while `HALT` exists |
 | `amend_position` | order-modifying | Looks up the real position. No removing SL/TP, no moving the SL further from entry, then re-checks max SL, R:R and € risk. Pure tightening is always allowed. Not found or lookup failed = blocked |
-| `amend_order` | order-modifying | Looks up the real pending order. Same rules, plus symbol allowlist and per-symbol cap on size changes. No size or entry changes while halted |
+| `amend_order` | order-modifying | Looks up the real pending order. Same rules, plus symbol allowlist, per-symbol lot cap, € risk and the €20 account total on size and entry changes; an entry move assumes the worse of "SL/TP keep their prices" and "keep their pips". No size or entry changes while halted |
+| both amends | order-modifying | Any field outside the tool's schema (`symbolName`, `side`, `volume` on a position...) is refused: an amend can't change what is traded or which way |
 | `startPlugin` | automation | Always blocked (and denied in permissions) |
 | any other `place_*order` / `amend_*` | unknown | Blocked (fail closed) |
+| any other cTrader tool not on the reviewed list | unknown | Blocked (fail closed) |
 | `close_position`, `close_position_partial`, `close_all_positions`, `cancel_order`, `cancel_all_pending_orders`, `stopPlugin` | risk-reducing | Not guarded by design; allowed even when halted. Still need user approval, and are audited |
 
 **`bash_guard.py`** (PreToolUse on `Bash` and `PowerShell`) blocks commands that contain the server's port, `/mcp`, or a localhost address together with `tools/call` or `mcp-session-id`. Deny rules in `settings.json` back it up (`Bash(*9876*)`, `Bash(*/mcp*)`, `Bash(*tools/call*)`, the PowerShell equivalents, and `WebFetch` to localhost/127.0.0.1).
@@ -118,6 +120,44 @@ Live sequence (14:54–14:56 UTC, approved with "go"): EURUSD sell market 0.01 �
 | Any other HTTP error, or a 404 that persists, still blocks and names the failing step | `test_persistent_404_fails_closed` |
 
 Recovery: toggled the MCP server in cTrader and reconnected it in Claude Code. After that the guard's lookup worked (`position #1 not found`), and the live sequence above passed.
+
+## Step 6: amends re-check volume, entry, symbol and side
+
+Tests were written first and run against the Step 5 guard. Result before the fix, and after:
+
+| Case | Expected | Before | After |
+|---|---|---|---|
+| 1. `amend_order` 0.01 → 0.5 lots | BLOCKED (lot cap) | ✅ BLOCKED | ✅ **live**: `0.5 lots on EURUSD is over the 0.1 lot cap` |
+| 1. `amend_order` 0.01 → 0.06 lots (€11.05 risk) | BLOCKED (€10) | ✅ BLOCKED | ✅ **live**: `risk €11.04 on EURUSD sell order #333513602 is over the €10 limit` |
+| 1. Size increase that takes the account over €20 (open €11.05 + order €9.21) | BLOCKED (€20 total) | ❌ **PASSED** | ✅ BLOCKED (offline): `total risk €20.25 would exceed the €20 limit (open €11.05 + #9 €9.21)` |
+| 1. Size increase within €20 | ALLOWED | ✅ | ✅ |
+| 2. Entry moved away from an unchanged SL price → 55p | BLOCKED (max SL) | ❌ **PASSED** | ✅ BLOCKED (offline) |
+| 2. Entry move doubles the stop → €11.05 | BLOCKED (€10) | ❌ **PASSED** | ✅ BLOCKED (offline) |
+| 2. Entry moved towards TP → R:R 0.71 | BLOCKED (R:R) | ❌ **PASSED** | ✅ BLOCKED (offline) |
+| 2. Entry moved past the SL | BLOCKED | ❌ **PASSED** | ✅ BLOCKED (offline) |
+| 2. Entry move with fresh SL/TP pips inside the limits | ALLOWED | ✅ | ✅ |
+| 3. `amend_order` with `symbolName`, `side` or `tradeSide` | BLOCKED | ❌ **PASSED** (field ignored by the guard) | ✅ BLOCKED (offline): `an amend can't change side on order #9` |
+| 3. `amend_position` with `symbolName`, `side` or `volume` | BLOCKED | ❌ **PASSED** | ✅ BLOCKED (offline) |
+
+The `amend_order` schema has no symbol or side field and `amend_position` has no volume field, so case 3 can only
+arise from a malformed or future call. The guard now refuses any field outside each tool's schema.
+
+Entry moves: cTrader's tool description doesn't say whether a pending order keeps its SL/TP **prices** or its
+**pips** when the entry moves, so the guard assumes the worse of the two for each (larger stop, smaller target).
+An entry move inside all limits is allowed; it is not treated as "moving the SL further from entry".
+
+Live sequence (16:04–16:06 UTC, approved with "go"): EURUSD sell limit 1.10000 0.01 → #333513602; amend to 0.5 lots →
+**BLOCKED**; amend to 0.06 lots → **BLOCKED**; order re-read: still 0.01 lots. Cancelled. (`get_pending_orders`
+kept listing it for a few seconds after `cancel_order` returned `cancelled`, then it was gone.)
+
+**Exposure review of every tool** (details in `docs/ctrader-tools.md`): the server has 78 tools and none that
+reverses, duplicates or scales into a position, runs commands or trades from the chart. Only the 4 `place_*` tools,
+`amend_order` and `startPlugin` can open or add exposure: all guarded, `startPlugin` also denied. To catch tools a
+future server version adds, the matcher now sends every `mcp__ctrader*__` tool (plus reverse/duplicate/scale/
+increase/execute/command-like names on any server) to the guard, which passes only the 65 reviewed safe tools and the
+guarded/risk-reducing ones; anything else is **blocked, fail closed** (6 regression tests). Not verified live: whether
+loading a workspace or template that contains a cBot instance could start it. No such workspace exists here; a cBot
+still needs `startPlugin` (denied) or a human click.
 
 ## Second layer in cTrader
 
