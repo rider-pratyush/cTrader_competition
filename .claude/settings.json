@@ -1,0 +1,118 @@
+{
+  "enabledMcpjsonServers": ["ctrader"],
+  "permissions": {
+    "allow": [
+      "mcp__ctrader__get_accounts_list",
+      "mcp__ctrader__get_balance",
+      "mcp__ctrader__get_account_statistics",
+      "mcp__ctrader__get_positions",
+      "mcp__ctrader__get_pending_orders",
+      "mcp__ctrader__get_order_history",
+      "mcp__ctrader__get_deals",
+      "mcp__ctrader__get_spot_prices",
+      "mcp__ctrader__get_symbol_details",
+      "mcp__ctrader__get_symbol_sessions",
+      "mcp__ctrader__get_symbols",
+      "mcp__ctrader__get_trendbars",
+      "mcp__ctrader__calculate_margin",
+      "mcp__ctrader__get_news",
+      "mcp__ctrader__get_server_time",
+      "mcp__ctrader__get_price_alerts",
+      "mcp__ctrader__get_watchlists",
+      "mcp__ctrader__listAvailableIndicators",
+      "mcp__ctrader__listChartIndicators",
+      "mcp__ctrader__getIndicatorValues",
+      "mcp__ctrader__list_charts",
+      "mcp__ctrader__get_active_chart",
+      "mcp__ctrader__get_chart_objects",
+      "mcp__ctrader__get_chart_viewport",
+      "mcp__ctrader__list_chart_templates",
+      "mcp__ctrader__list_workspaces",
+      "mcp__ctrader__get_current_app",
+      "mcp__ctrader__get_layout_mode",
+      "mcp__ctrader__get_asp_tab",
+      "mcp__ctrader__get_trade_watch_tab",
+      "mcp__ctrader__get_market_watch_panel",
+      "mcp__ctrader__listPlugins",
+
+      "mcp__ctrader__open_chart",
+      "mcp__ctrader__close_chart",
+      "mcp__ctrader__focus_chart",
+      "mcp__ctrader__change_chart_symbol",
+      "mcp__ctrader__change_chart_timeframe",
+      "mcp__ctrader__zoom_chart",
+      "mcp__ctrader__scroll_chart",
+      "mcp__ctrader__addChartIndicator",
+      "mcp__ctrader__removeChartIndicator",
+      "mcp__ctrader__update_indicator_parameters",
+      "mcp__ctrader__add_chart_object",
+      "mcp__ctrader__update_chart_object",
+      "mcp__ctrader__delete_chart_object",
+      "mcp__ctrader__clear_chart_objects",
+      "mcp__ctrader__apply_chart_template",
+      "mcp__ctrader__save_chart_template",
+      "mcp__ctrader__load_workspace",
+      "mcp__ctrader__save_workspace",
+      "mcp__ctrader__set_layout_mode",
+      "mcp__ctrader__set_asp_tab",
+      "mcp__ctrader__set_trade_watch_tab",
+      "mcp__ctrader__set_market_watch_panel",
+      "mcp__ctrader__switch_app",
+      "mcp__ctrader__show_notification",
+      "mcp__ctrader__create_watchlist",
+      "mcp__ctrader__add_symbol_to_watchlist",
+      "mcp__ctrader__remove_symbol_from_watchlist",
+      "mcp__ctrader__rename_watchlist",
+      "mcp__ctrader__create_price_alert",
+      "mcp__ctrader__delete_price_alert",
+
+      "Bash(python .claude/skills/ctrader-risk-math/scripts/risk_math.py:*)"
+    ],
+    "ask": [
+      "mcp__ctrader__place_market_order",
+      "mcp__ctrader__place_limit_order",
+      "mcp__ctrader__place_stop_order",
+      "mcp__ctrader__place_stop_limit_order",
+      "mcp__ctrader__amend_order",
+      "mcp__ctrader__amend_position",
+      "mcp__ctrader__cancel_order",
+      "mcp__ctrader__cancel_all_pending_orders",
+      "mcp__ctrader__close_position",
+      "mcp__ctrader__close_position_partial",
+      "mcp__ctrader__close_all_positions",
+      "mcp__ctrader__stopPlugin",
+      "mcp__ctrader__delete_chart_template",
+      "mcp__ctrader__delete_workspace",
+      "mcp__ctrader__delete_watchlist"
+    ],
+    "deny": [
+      "mcp__ctrader__startPlugin"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__ctrader__(place_market_order|place_limit_order|place_stop_order|place_stop_limit_order|amend_order|amend_position|startPlugin)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/risk_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__ctrader__(place_market_order|place_limit_order|place_stop_order|place_stop_limit_order|amend_order|amend_position|cancel_order|cancel_all_pending_orders|close_position|close_position_partial|close_all_positions|stopPlugin)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/audit_log.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+# Runtime state - never commit
+logs/
+HALT
+
+# Secrets / tokens / local overrides
+.env
+.env.*
+*.token
+*token*.json
+*secret*
+*credentials*
+.claude/settings.local.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
